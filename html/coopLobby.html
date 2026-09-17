@@ -400,22 +400,25 @@
         const paneJoin = document.getElementById('paneJoin');
 
         tabCreate.addEventListener('click', () => {
+            if (isHost) return;
             isHost = true;
             tabCreate.classList.add('active');
             tabJoin.classList.remove('active');
             paneCreate.classList.add('active');
             paneJoin.classList.remove('active');
-            if (!activeRoomCode) {
-                initHostRoom();
-            }
+            initHostRoom();
         });
 
         tabJoin.addEventListener('click', () => {
+            if (!isHost) return;
             isHost = false;
             tabJoin.classList.add('active');
             tabCreate.classList.remove('active');
             paneJoin.classList.add('active');
             paneCreate.classList.remove('active');
+            // Clean up host peer so Player 2 isn't registered as a conflicting host
+            coopNet.disconnect();
+            activeRoomCode = '';
         });
 
         // Initialize Host Room (Stable)
@@ -445,10 +448,33 @@
             startBtn.textContent = savedData.currentLevel > 0 ? `Resume Co-Op (Level ${savedData.currentLevel + 1})` : 'Start Co-Op Game';
         }
 
+        function onPlayer2Disconnected() {
+            const hostP2Status = document.getElementById('hostP2Status');
+            if (hostP2Status) {
+                hostP2Status.textContent = 'Waiting for Player 2...';
+                hostP2Status.className = 'player-status status-waiting';
+            }
+
+            const startBtn = document.getElementById('hostStartBtn');
+            startBtn.disabled = true;
+            startBtn.textContent = 'Waiting for Player 2...';
+        }
+
         coopNet.on('PLAYER_JOINED', onPlayer2Connected);
-        coopNet.on('connected', (data) => {
-            if (data && data.isHost) {
-                onPlayer2Connected();
+        coopNet.on('PLAYER_LEFT', onPlayer2Disconnected);
+        coopNet.on('disconnected', () => {
+            if (isHost) {
+                onPlayer2Disconnected();
+            } else {
+                const card = document.getElementById('joinLobbyCard');
+                if (card) card.style.display = 'none';
+                const help = document.getElementById('joinHelpText');
+                if (help) help.textContent = 'Disconnected from Host. Check code and reconnect.';
+                const btn = document.getElementById('joinConnectBtn');
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = 'Connect';
+                }
             }
         });
 
@@ -476,6 +502,7 @@
             const btn = document.getElementById('joinConnectBtn');
             btn.disabled = true;
             btn.textContent = 'Connecting...';
+            document.getElementById('joinHelpText').textContent = 'Connecting to Host... Please wait.';
 
             try {
                 const res = await coopNet.joinRoom(code);
@@ -486,9 +513,12 @@
                 document.getElementById('joinLobbyCard').style.display = 'flex';
                 document.getElementById('joinHelpText').textContent = 'Waiting for Host to start the game...';
             } catch (err) {
-                alert('Could not join room. Please verify the code and ensure Host is in the lobby.');
+                console.error('[CoopLobby] Join error:', err);
+                const msg = err && err.message ? err.message : 'Could not join room. Please verify the code and ensure Host is in the lobby.';
+                alert(msg);
                 btn.disabled = false;
                 btn.textContent = 'Connect';
+                document.getElementById('joinHelpText').textContent = 'Could not join. Verify code and ensure Host is in the lobby.';
             }
         });
 

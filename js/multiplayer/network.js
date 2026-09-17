@@ -12,22 +12,16 @@ const ICE_SERVERS = [
     // Public STUN servers for direct P2P
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    { urls: 'stun:stun.services.mozilla.com' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
 
     // Free OpenRelay TURN servers for cross-network / symmetric NAT traversal
     {
-        urls: 'turn:openrelay.metered.ca:80',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-    },
-    {
-        urls: 'turn:openrelay.metered.ca:443',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-    },
-    {
-        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+        urls: [
+            'turn:openrelay.metered.ca:80',
+            'turn:openrelay.metered.ca:443',
+            'turn:openrelay.metered.ca:443?transport=tcp'
+        ],
         username: 'openrelayproject',
         credential: 'openrelayproject'
     }
@@ -51,6 +45,16 @@ export class CoopNetwork {
             this.listeners.set(eventType, []);
         }
         this.listeners.get(eventType).push(callback);
+    }
+
+    off(eventType, callback) {
+        if (!this.listeners.has(eventType)) return;
+        if (!callback) {
+            this.listeners.delete(eventType);
+        } else {
+            const list = this.listeners.get(eventType).filter(cb => cb !== callback);
+            this.listeners.set(eventType, list);
+        }
     }
 
     emit(eventType, data) {
@@ -105,8 +109,7 @@ export class CoopNetwork {
             this.peer = new window.Peer(hostPeerId, {
                 debug: 1,
                 config: {
-                    iceServers: ICE_SERVERS,
-                    iceCandidatePoolSize: 10
+                    iceServers: ICE_SERVERS
                 }
             });
 
@@ -128,7 +131,7 @@ export class CoopNetwork {
         });
     }
 
-    joinRoom(code, maxRetries = 10) {
+    joinRoom(code, maxRetries = 5) {
         return new Promise((resolve, reject) => {
             this.isHost = false;
             this.roomCode = code.toUpperCase().trim();
@@ -143,18 +146,27 @@ export class CoopNetwork {
 
             let attempt = 0;
             let resolved = false;
+            let activeTimer = null;
 
             this.peer = new window.Peer({
                 debug: 1,
                 config: {
-                    iceServers: ICE_SERVERS,
-                    iceCandidatePoolSize: 10
+                    iceServers: ICE_SERVERS
                 }
             });
+
+            const cleanupAttemptTimer = () => {
+                if (activeTimer) {
+                    clearTimeout(activeTimer);
+                    activeTimer = null;
+                }
+            };
 
             const tryConnect = () => {
                 if (resolved || !this.peer || this.peer.destroyed) return;
                 attempt++;
+                cleanupAttemptTimer();
+
                 console.log(`[CoopNetwork] Connecting to host: ${hostPeerId} (Attempt ${attempt}/${maxRetries})...`);
 
                 const conn = this.peer.connect(hostPeerId, {
@@ -162,18 +174,21 @@ export class CoopNetwork {
                     serialization: 'json'
                 });
 
-                let timer = setTimeout(() => {
-                    if (!this.isConnected && attempt < maxRetries && !resolved) {
-                        console.warn('[CoopNetwork] Connection attempt timed out, retrying in 1s...');
-                        try { conn.close(); } catch (e) {}
-                        this.retryTimeout = setTimeout(tryConnect, 1200);
-                    } else if (!this.isConnected && !resolved) {
-                        reject(new Error('Unable to connect to host across network.'));
+                // WebRTC ICE connection timeout - allow adequate time (10s) for cross-network candidate gathering
+                activeTimer = setTimeout(() => {
+                    if (resolved) return;
+                    console.warn(`[CoopNetwork] Connection attempt ${attempt} timed out.`);
+                    try { conn.close(); } catch (e) {}
+
+                    if (attempt < maxRetries && !resolved) {
+                        this.retryTimeout = setTimeout(tryConnect, 1500);
+                    } else if (!resolved) {
+                        reject(new Error('Unable to connect to host across network. Please verify the code and ensure Host is in the lobby.'));
                     }
-                }, 4000);
+                }, 10000);
 
                 conn.on('open', () => {
-                    clearTimeout(timer);
+                    cleanupAttemptTimer();
                     if (!resolved) {
                         resolved = true;
                         console.log('[CoopNetwork] Connected to host over WebRTC DataChannel!');
@@ -184,9 +199,21 @@ export class CoopNetwork {
 
                 conn.on('error', (err) => {
                     console.warn('[CoopNetwork] Connection error:', err);
-                    clearTimeout(timer);
+                    cleanupAttemptTimer();
                     if (!resolved && attempt < maxRetries) {
                         this.retryTimeout = setTimeout(tryConnect, 1500);
+                    } else if (!resolved) {
+                        reject(err);
+                    }
+                });
+
+                conn.on('close', () => {
+                    if (!resolved) {
+                        console.warn('[CoopNetwork] Connection closed before opening.');
+                        cleanupAttemptTimer();
+                        if (attempt < maxRetries) {
+                            this.retryTimeout = setTimeout(tryConnect, 1500);
+                        }
                     }
                 });
             };
@@ -198,7 +225,18 @@ export class CoopNetwork {
 
             this.peer.on('error', (err) => {
                 console.error('[CoopNetwork] Client peer error:', err);
-                if (!resolved && attempt < maxRetries) {
+                cleanupAttemptTimer();
+
+                if (err.type === 'peer-unavailable') {
+                    // Host not yet registered with signaling server, retry if early attempt
+                    if (!resolved && attempt < 2) {
+                        this.retryTimeout = setTimeout(tryConnect, 1500);
+                        return;
+                    }
+                    if (!resolved) {
+                        reject(new Error('Host room not found. Please verify the code and ensure Host is in the lobby.'));
+                    }
+                } else if (!resolved && attempt < maxRetries) {
                     this.retryTimeout = setTimeout(tryConnect, 1500);
                 } else if (!resolved) {
                     reject(err);
@@ -213,15 +251,25 @@ export class CoopNetwork {
         }
 
         this.connection = conn;
-        this.isConnected = true;
-        console.log(`[CoopNetwork] DataChannel ESTABLISHED (isHost: ${this.isHost})`);
-        this.emit('connected', { isHost: this.isHost, roomCode: this.roomCode });
 
-        if (this.isHost) {
-            this.emit('PLAYER_JOINED', { playerId: 2, name: 'Player 2 (Orange)' });
-            this.send('HOST_ACK', { roomCode: this.roomCode });
+        const handleChannelOpen = () => {
+            if (this.connection !== conn) return;
+            this.isConnected = true;
+            console.log(`[CoopNetwork] DataChannel OPEN and ACTIVE (isHost: ${this.isHost})`);
+            this.emit('connected', { isHost: this.isHost, roomCode: this.roomCode });
+
+            if (this.isHost) {
+                this.emit('PLAYER_JOINED', { playerId: 2, name: 'Player 2 (Orange)' });
+                this.send('HOST_ACK', { roomCode: this.roomCode });
+            } else {
+                this.send('PLAYER_JOINED', { playerId: 2, name: 'Player 2 (Orange)' });
+            }
+        };
+
+        if (conn.open) {
+            handleChannelOpen();
         } else {
-            this.send('PLAYER_JOINED', { playerId: 2, name: 'Player 2 (Orange)' });
+            conn.on('open', handleChannelOpen);
         }
 
         conn.on('data', (packet) => {
@@ -257,8 +305,14 @@ export class CoopNetwork {
 
         conn.on('close', () => {
             console.warn('[CoopNetwork] DataChannel closed');
-            this.isConnected = false;
-            this.emit('disconnected', {});
+            if (this.connection === conn) {
+                this.connection = null;
+                this.isConnected = false;
+                this.emit('disconnected', {});
+                if (this.isHost) {
+                    this.emit('PLAYER_LEFT', { playerId: 2 });
+                }
+            }
         });
 
         conn.on('error', (err) => {
