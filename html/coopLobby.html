@@ -346,6 +346,38 @@
             <p style="color: #aaa; font-size: 0.95rem;" id="joinHelpText">Ask the Host for their 6-letter Room Code to join!</p>
         </div>
 
+        <!-- CROSS-NETWORK RELAY SETTINGS -->
+        <div style="margin-top: 15px; width: 100%;">
+            <button id="toggleRelayBtn" style="background: rgba(255, 255, 255, 0.05); border: 1px dashed rgba(54, 255, 1, 0.4); color: #a5d6a7; padding: 6px 16px; border-radius: 20px; cursor: pointer; font-size: 0.9rem; transition: all 0.2s ease;">
+                🌐 Cross-Network / Relay Settings (Optional)
+            </button>
+
+            <div id="relaySettingsBox" style="display: none; background: rgba(0, 0, 0, 0.7); border: 1px solid #36FF01; border-radius: 14px; padding: 16px; margin-top: 10px; text-align: left; font-size: 0.85rem; color: #ccc;">
+                <p style="margin-bottom: 8px; color: #36FF01; font-weight: bold;">Cross-Network NAT / Relay Traversal:</p>
+                <p style="margin-bottom: 12px; color: #aaa; font-size: 0.82rem; line-height: 1.4;">
+                    Direct P2P works on same Wi-Fi and most home routers. If both devices are on different networks (e.g. mobile 4G/5G, hotspot, or campus firewall) and connection times out, enter your free <strong>Metered.ca</strong> TURN key below:
+                </p>
+                <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px;">
+                    <div>
+                        <label style="color: #00E5FF; display: block; margin-bottom: 3px;">Metered App Name (from *.metered.live):</label>
+                        <input id="meteredAppInput" type="text" placeholder="e.g. mygame" style="width: 100%; background: #111; border: 1px solid #444; border-radius: 6px; padding: 6px 10px; color: #fff; font-size: 0.85rem;" />
+                    </div>
+                    <div>
+                        <label style="color: #00E5FF; display: block; margin-bottom: 3px;">Metered API Key:</label>
+                        <input id="meteredKeyInput" type="password" placeholder="e.g. abc123def456..." style="width: 100%; background: #111; border: 1px solid #444; border-radius: 6px; padding: 6px 10px; color: #fff; font-size: 0.85rem;" />
+                    </div>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: center;">
+                    <button id="saveRelayBtn" style="background: #2e7d32; border: 1px solid #36FF01; color: #fff; padding: 6px 14px; border-radius: 8px; cursor: pointer; font-weight: bold;">Save Relay</button>
+                    <button id="clearRelayBtn" style="background: transparent; border: 1px solid #666; color: #aaa; padding: 6px 12px; border-radius: 8px; cursor: pointer;">Clear</button>
+                    <span id="relayStatusMsg" style="font-size: 0.8rem; color: #36FF01; margin-left: 5px;"></span>
+                </div>
+                <p style="margin-top: 8px; font-size: 0.78rem; color: #777;">
+                    Free 50GB/mo TURN account available at <a href="https://www.metered.ca/tools/openrelay/" target="_blank" style="color: #00E5FF;">metered.ca/tools/openrelay/</a> (takes 30 seconds).
+                </p>
+            </div>
+        </div>
+
         <!-- SAVED DATA JSON BAR -->
         <div class="saved-progress-box">
             <div>
@@ -519,6 +551,86 @@
                 btn.disabled = false;
                 btn.textContent = 'Connect';
                 document.getElementById('joinHelpText').textContent = 'Could not join. Verify code and ensure Host is in the lobby.';
+            }
+        });
+
+        // Relay Settings Toggle & Save
+        const toggleRelayBtn = document.getElementById('toggleRelayBtn');
+        const relaySettingsBox = document.getElementById('relaySettingsBox');
+        const meteredAppInput = document.getElementById('meteredAppInput');
+        const meteredKeyInput = document.getElementById('meteredKeyInput');
+        const saveRelayBtn = document.getElementById('saveRelayBtn');
+        const clearRelayBtn = document.getElementById('clearRelayBtn');
+        const relayStatusMsg = document.getElementById('relayStatusMsg');
+
+        meteredAppInput.value = localStorage.getItem('fate_coop_metered_app') || '';
+        meteredKeyInput.value = localStorage.getItem('fate_coop_metered_key') || '';
+        if (meteredAppInput.value) {
+            toggleRelayBtn.textContent = '🌐 Cross-Network Relay: ENABLED (Metered)';
+            toggleRelayBtn.style.color = '#36FF01';
+        }
+
+        toggleRelayBtn.addEventListener('click', () => {
+            const isHidden = relaySettingsBox.style.display === 'none';
+            relaySettingsBox.style.display = isHidden ? 'block' : 'none';
+        });
+
+        saveRelayBtn.addEventListener('click', async () => {
+            const app = meteredAppInput.value.trim();
+            const key = meteredKeyInput.value.trim();
+            if (!app || !key) {
+                alert('Please enter both your Metered App Name and API Key.');
+                return;
+            }
+            localStorage.setItem('fate_coop_metered_app', app);
+            localStorage.setItem('fate_coop_metered_key', key);
+            relayStatusMsg.textContent = 'Testing credentials...';
+
+            const res = await coopNet.loadMeteredTurnIfConfigured();
+            if (res) {
+                relayStatusMsg.textContent = '✅ Relay verified and active!';
+                toggleRelayBtn.textContent = '🌐 Cross-Network Relay: ENABLED (Metered)';
+                toggleRelayBtn.style.color = '#36FF01';
+                if (isHost) {
+                    initHostRoom();
+                }
+            } else {
+                relayStatusMsg.textContent = '⚠️ Could not verify key. Check details.';
+                relayStatusMsg.style.color = '#ff8888';
+            }
+        });
+
+        clearRelayBtn.addEventListener('click', () => {
+            localStorage.removeItem('fate_coop_metered_app');
+            localStorage.removeItem('fate_coop_metered_key');
+            localStorage.removeItem('fate_coop_turn_config');
+            meteredAppInput.value = '';
+            meteredKeyInput.value = '';
+            relayStatusMsg.textContent = 'Relay cleared (using direct STUN P2P).';
+            relayStatusMsg.style.color = '#aaa';
+            toggleRelayBtn.textContent = '🌐 Cross-Network / Relay Settings (Optional)';
+            toggleRelayBtn.style.color = '#a5d6a7';
+            if (isHost) {
+                initHostRoom();
+            }
+        });
+
+        // Network diagnostic updates for Player 2
+        coopNet.on('connecting_attempt', (d) => {
+            const help = document.getElementById('joinHelpText');
+            if (help && !coopNet.isConnected) {
+                help.textContent = `Connecting (Attempt ${d.attempt}/${d.maxRetries})... Exchanging network routes.`;
+            }
+        });
+
+        coopNet.on('ice_state', (state) => {
+            const help = document.getElementById('joinHelpText');
+            if (help && !coopNet.isConnected) {
+                if (state === 'checking') {
+                    help.textContent = 'Exchanging network candidates across Internet...';
+                } else if (state === 'connected') {
+                    help.textContent = 'WebRTC network route verified!';
+                }
             }
         });
 

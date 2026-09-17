@@ -8,23 +8,15 @@
  * - Clean connection lifecycle preventing overlapping/stale connections.
  */
 
-const ICE_SERVERS = [
-    // Public STUN servers for direct P2P
+const DEFAULT_STUN_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun4.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-
-    // Free OpenRelay TURN servers for cross-network / symmetric NAT traversal
-    {
-        urls: [
-            'turn:openrelay.metered.ca:80',
-            'turn:openrelay.metered.ca:443',
-            'turn:openrelay.metered.ca:443?transport=tcp'
-        ],
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-    }
+    { urls: 'stun:stun.sipgate.net:3478' },
+    { urls: 'stun:stun.services.mozilla.com' }
 ];
 
 export class CoopNetwork {
@@ -70,6 +62,46 @@ export class CoopNetwork {
         }
     }
 
+    getIceServers() {
+        const servers = [...DEFAULT_STUN_SERVERS];
+        try {
+            const customTurn = localStorage.getItem('fate_coop_turn_config');
+            if (customTurn) {
+                const parsed = JSON.parse(customTurn);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                    servers.unshift(...parsed);
+                } else if (parsed && parsed.urls) {
+                    servers.unshift(parsed);
+                }
+            }
+        } catch (e) {
+            console.warn('[CoopNetwork] Error loading custom TURN config:', e);
+        }
+        return servers;
+    }
+
+    async loadMeteredTurnIfConfigured() {
+        try {
+            const meteredApp = (localStorage.getItem('fate_coop_metered_app') || '').trim();
+            const meteredKey = (localStorage.getItem('fate_coop_metered_key') || '').trim();
+            if (meteredApp && meteredKey) {
+                const url = `https://${meteredApp}.metered.live/api/v1/turn/credentials?apiKey=${meteredKey}`;
+                const res = await fetch(url);
+                if (res.ok) {
+                    const ice = await res.json();
+                    if (Array.isArray(ice) && ice.length > 0) {
+                        localStorage.setItem('fate_coop_turn_config', JSON.stringify(ice));
+                        console.log('[CoopNetwork] Loaded dynamic Metered TURN credentials');
+                        return ice;
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn('[CoopNetwork] Failed fetching Metered TURN credentials:', e);
+        }
+        return null;
+    }
+
     _generateRoomCode() {
         const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
         let code = '';
@@ -79,7 +111,9 @@ export class CoopNetwork {
         return code;
     }
 
-    createRoom(existingCode = null) {
+    async createRoom(existingCode = null) {
+        await this.loadMeteredTurnIfConfigured();
+
         return new Promise((resolve, reject) => {
             this.isHost = true;
             if (existingCode) {
@@ -106,10 +140,13 @@ export class CoopNetwork {
 
             console.log('[CoopNetwork] Creating host peer:', hostPeerId);
 
+            const iceServers = this.getIceServers();
+            console.log('[CoopNetwork] Host ICE Servers configured:', iceServers.length);
+
             this.peer = new window.Peer(hostPeerId, {
                 debug: 1,
                 config: {
-                    iceServers: ICE_SERVERS
+                    iceServers: iceServers
                 }
             });
 
@@ -121,6 +158,7 @@ export class CoopNetwork {
 
             this.peer.on('connection', (conn) => {
                 console.log('[CoopNetwork] Host received incoming connection from peer:', conn.peer);
+                this._attachConnectionDiagnostics(conn);
                 this._setupDataChannel(conn);
             });
 
@@ -131,7 +169,9 @@ export class CoopNetwork {
         });
     }
 
-    joinRoom(code, maxRetries = 5) {
+    async joinRoom(code, maxRetries = 3) {
+        await this.loadMeteredTurnIfConfigured();
+
         return new Promise((resolve, reject) => {
             this.isHost = false;
             this.roomCode = code.toUpperCase().trim();
@@ -148,10 +188,13 @@ export class CoopNetwork {
             let resolved = false;
             let activeTimer = null;
 
+            const iceServers = this.getIceServers();
+            console.log('[CoopNetwork] Client ICE Servers configured:', iceServers.length);
+
             this.peer = new window.Peer({
                 debug: 1,
                 config: {
-                    iceServers: ICE_SERVERS
+                    iceServers: iceServers
                 }
             });
 
@@ -168,24 +211,28 @@ export class CoopNetwork {
                 cleanupAttemptTimer();
 
                 console.log(`[CoopNetwork] Connecting to host: ${hostPeerId} (Attempt ${attempt}/${maxRetries})...`);
+                this.emit('connecting_attempt', { attempt, maxRetries });
 
                 const conn = this.peer.connect(hostPeerId, {
                     reliable: true,
                     serialization: 'json'
                 });
 
-                // WebRTC ICE connection timeout - allow adequate time (10s) for cross-network candidate gathering
+                this._attachConnectionDiagnostics(conn);
+
+                // Allow 25 seconds for cross-network WebRTC STUN/TURN exchange and NAT hole-punching
                 activeTimer = setTimeout(() => {
                     if (resolved) return;
-                    console.warn(`[CoopNetwork] Connection attempt ${attempt} timed out.`);
+                    console.warn(`[CoopNetwork] Connection attempt ${attempt} reached timeout limit (25s).`);
                     try { conn.close(); } catch (e) {}
 
                     if (attempt < maxRetries && !resolved) {
-                        this.retryTimeout = setTimeout(tryConnect, 1500);
+                        console.log('[CoopNetwork] Scheduling retry attempt in 2s...');
+                        this.retryTimeout = setTimeout(tryConnect, 2000);
                     } else if (!resolved) {
-                        reject(new Error('Unable to connect to host across network. Please verify the code and ensure Host is in the lobby.'));
+                        reject(new Error('Unable to connect to host across different networks. If your devices are behind restrictive mobile data or firewalls, configure a free TURN relay in Network Settings.'));
                     }
-                }, 10000);
+                }, 25000);
 
                 conn.on('open', () => {
                     cleanupAttemptTimer();
@@ -201,7 +248,7 @@ export class CoopNetwork {
                     console.warn('[CoopNetwork] Connection error:', err);
                     cleanupAttemptTimer();
                     if (!resolved && attempt < maxRetries) {
-                        this.retryTimeout = setTimeout(tryConnect, 1500);
+                        this.retryTimeout = setTimeout(tryConnect, 2000);
                     } else if (!resolved) {
                         reject(err);
                     }
@@ -212,7 +259,7 @@ export class CoopNetwork {
                         console.warn('[CoopNetwork] Connection closed before opening.');
                         cleanupAttemptTimer();
                         if (attempt < maxRetries) {
-                            this.retryTimeout = setTimeout(tryConnect, 1500);
+                            this.retryTimeout = setTimeout(tryConnect, 2000);
                         }
                     }
                 });
@@ -230,19 +277,43 @@ export class CoopNetwork {
                 if (err.type === 'peer-unavailable') {
                     // Host not yet registered with signaling server, retry if early attempt
                     if (!resolved && attempt < 2) {
-                        this.retryTimeout = setTimeout(tryConnect, 1500);
+                        this.retryTimeout = setTimeout(tryConnect, 2000);
                         return;
                     }
                     if (!resolved) {
                         reject(new Error('Host room not found. Please verify the code and ensure Host is in the lobby.'));
                     }
                 } else if (!resolved && attempt < maxRetries) {
-                    this.retryTimeout = setTimeout(tryConnect, 1500);
+                    this.retryTimeout = setTimeout(tryConnect, 2000);
                 } else if (!resolved) {
                     reject(err);
                 }
             });
         });
+    }
+
+    _attachConnectionDiagnostics(conn) {
+        if (!conn) return;
+        const checkPC = () => {
+            const pc = conn.peerConnection;
+            if (pc && !pc._hasDiagnostics) {
+                pc._hasDiagnostics = true;
+                pc.addEventListener('iceconnectionstatechange', () => {
+                    console.log(`[CoopNetwork] ICE State: ${pc.iceConnectionState}`);
+                    this.emit('ice_state', pc.iceConnectionState);
+                });
+                pc.addEventListener('connectionstatechange', () => {
+                    console.log(`[CoopNetwork] Connection State: ${pc.connectionState}`);
+                    this.emit('connection_state', pc.connectionState);
+                });
+                pc.addEventListener('icecandidateerror', (evt) => {
+                    console.warn(`[CoopNetwork] ICE Candidate notice [${evt.port}]:`, evt.errorText || evt.url);
+                });
+            }
+        };
+        checkPC();
+        setTimeout(checkPC, 250);
+        setTimeout(checkPC, 1000);
     }
 
     _setupDataChannel(conn) {
