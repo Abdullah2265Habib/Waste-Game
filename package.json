@@ -1,0 +1,12 @@
+{
+  "name": "waste-game-relay",
+  "version": "1.0.0",
+  "description": "Waste Game 2-Player Co-Op Relay and Static Web Server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

@@ -51,16 +51,19 @@ class CoopGameManager {
             if (this.isHost) {
                 await coopNet.createRoom(this.roomCode);
             } else {
-                await coopNet.joinRoom(this.roomCode);
+                // Host may still be loading its game page, so wait longer than in the lobby.
+                await coopNet.joinRoom(this.roomCode, 3, { waitForHostMs: 30000 });
             }
         } catch (e) {
-            console.warn('[CoopGameManager] WebRTC connect notice:', e);
+            console.warn('[CoopGameManager] Network connect notice:', e);
+            this._showDisconnectModal(true);
         }
     }
 
     _bindNetworkEvents() {
         coopNet.on('connected', () => {
-            console.log('[CoopGameManager] WebRTC DataChannel connected successfully!');
+            console.log('[CoopGameManager] Partner connected via', coopNet.transportMode);
+            this._showDisconnectModal(false);
             const roleBadge = document.getElementById('hudRole');
             if (roleBadge) {
                 roleBadge.textContent = this.isHost ? 'HOST (BLUE) - ONLINE' : 'PLAYER 2 (ORANGE) - ONLINE';
@@ -111,10 +114,24 @@ class CoopGameManager {
 
         coopNet.on('disconnected', () => {
             const roleBadge = document.getElementById('hudRole');
-            if (roleBadge) roleBadge.textContent = 'DISCONNECTED';
-            const overlay = document.getElementById('disconnectModal');
-            if (overlay) overlay.classList.add('active');
+            if (roleBadge) roleBadge.textContent = this.isHost ? 'HOST (BLUE) - RECONNECTING...' : 'PLAYER 2 (ORANGE) - RECONNECTING...';
+            // Short drops are normal (lobby -> game page switch, mobile network hiccups);
+            // only show the modal if the partner does not come back.
+            clearTimeout(this._disconnectTimer);
+            this._disconnectTimer = setTimeout(() => {
+                if (!coopNet.isConnected) this._showDisconnectModal(true);
+            }, 10000);
         });
+    }
+
+    _showDisconnectModal(show) {
+        if (!show) clearTimeout(this._disconnectTimer);
+        const overlay = document.getElementById('disconnectModal');
+        if (overlay) overlay.classList.toggle('active', show);
+        if (show) {
+            const roleBadge = document.getElementById('hudRole');
+            if (roleBadge) roleBadge.textContent = 'DISCONNECTED';
+        }
     }
 
     _startLevel(index) {
