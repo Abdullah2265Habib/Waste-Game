@@ -2,6 +2,10 @@
 
 import { Vector } from '../bussinessLogic/vector.js';
 
+/** Quick-chat lines for keys 1-5. */
+export const EMOTES = ['HELP!', 'WAIT!', 'GO GO GO!', 'STAND HERE!', 'THANKS!'];
+const EMOTE_SECONDS = 2.5;
+
 export class CoopPlayer {
     static playerXSpeed = 10;
     static jumpSpeed = 17;
@@ -17,10 +21,36 @@ export class CoopPlayer {
         this.hasShield = false;
         this.invulnerableTimer = 0;
         this.isAlive = true;
+        // Where a downed player waits to be revived (last spot they stood on safely).
+        this.lastSafePos = this.pos;
+        this.emote = '';
+        this.emoteTimer = 0;
     }
 
     get type() {
         return 'player';
+    }
+
+    /** Knocked out: the body stays on the last safe ground so teammates can revive it. */
+    down() {
+        this.isAlive = false;
+        this.hasShield = false;
+        this.isCrouched = false;
+        this.size = new Vector(0.5, 1);
+        this.pos = this.lastSafePos;
+        this.speed = new Vector(0, 0);
+    }
+
+    revive() {
+        if (this.isAlive) return;
+        this.isAlive = true;
+        this.invulnerableTimer = 2; // grace period after getting back up
+        this.speed = new Vector(0, 0);
+    }
+
+    setEmote(text) {
+        this.emote = text;
+        this.emoteTimer = EMOTE_SECONDS;
     }
 
     _handleCrouch(level, keys) {
@@ -60,7 +90,7 @@ export class CoopPlayer {
     }
 
     _isOnLadder(level) {
-        return level.actors.some(actor => 
+        return level.actors.some(actor =>
             actor.type === 'ladder' &&
             this.pos.x + this.size.x > actor.pos.x &&
             this.pos.x < actor.pos.x + actor.size.x &&
@@ -95,10 +125,17 @@ export class CoopPlayer {
             this.speed.y += step * CoopPlayer.gravity;
             const motion = new Vector(0, this.speed.y * step);
             const newPos = this.pos.plus(motion);
-            const obstacle = level.obstacleAt(newPos, this.size);
+            let obstacle = level.obstacleAt(newPos, this.size);
+            // Human towers: a falling player lands on a teammate's head.
+            if (!obstacle && this.speed.y > 0 && level.playerBelow && level.playerBelow(this, newPos)) {
+                obstacle = 'player';
+            }
 
             if (obstacle) {
-                level.playerTouched(obstacle, this);
+                if (obstacle !== 'player') level.playerTouched(obstacle, this);
+                if (this.isAlive && this.speed.y > 0 && obstacle !== 'lava') {
+                    this.lastSafePos = this.pos; // standing on something solid
+                }
                 if (keys && keys.up && this.speed.y > 0) {
                     this.speed.y = -CoopPlayer.jumpSpeed;
                 } else {
@@ -114,12 +151,13 @@ export class CoopPlayer {
         if (this.invulnerableTimer > 0) {
             this.invulnerableTimer = Math.max(0, this.invulnerableTimer - step);
         }
-
-        if (!this.isAlive) {
-            this.pos = this.pos.plus(new Vector(0, step * 2));
-            this.size = new Vector(this.size.x, Math.max(0.1, this.size.y - step));
-            return;
+        if (this.emoteTimer > 0) {
+            this.emoteTimer = Math.max(0, this.emoteTimer - step);
+            if (this.emoteTimer === 0) this.emote = '';
         }
+
+        // Downed: lie still and wait for a teammate.
+        if (!this.isAlive) return;
 
         const onLadder = this._isOnLadder(level);
         if (!onLadder) {
@@ -157,7 +195,8 @@ export class CoopPlayer {
             crouch: this.isCrouched,
             shield: this.hasShield,
             invuln: this.invulnerableTimer > 0,
-            alive: this.isAlive
+            alive: this.isAlive,
+            em: this.emoteTimer > 0 ? this.emote : ''
         };
     }
 
@@ -169,6 +208,7 @@ export class CoopPlayer {
         this.hasShield = data.shield;
         this.isAlive = data.alive;
         this.invulnerableTimer = data.invuln ? 0.1 : 0;
+        this.emote = data.em || '';
         if (data.crouch) {
             this.size = new Vector(0.5, 0.5);
         } else {

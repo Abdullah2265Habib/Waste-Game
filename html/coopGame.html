@@ -330,6 +330,54 @@
 			font-weight: normal;
 		}
 
+		/* Revive meter over a downed player */
+		.revive-meter {
+			position: absolute;
+			left: 50%;
+			top: -24px;
+			width: 26px;
+			height: 5px;
+			transform: translateX(-50%);
+			background: rgba(0, 0, 0, 0.8);
+			border: 1px solid #ffffff;
+			border-radius: 3px;
+			overflow: hidden;
+		}
+
+		.revive-fill {
+			height: 100%;
+			background: #04FF61;
+		}
+
+		.player-dead::after {
+			content: '✚';
+			position: absolute;
+			left: 50%;
+			top: 50%;
+			transform: translate(-50%, -50%);
+			color: #04FF61;
+			font-size: 10px;
+			font-weight: 900;
+			animation: invulnerableBlink 0.6s infinite alternate;
+		}
+
+		/* Quick-chat speech bubble (keys 1-5) */
+		.emote-bubble {
+			position: absolute;
+			left: 50%;
+			bottom: calc(100% + 16px);
+			transform: translateX(-50%);
+			padding: 2px 6px;
+			border-radius: 8px;
+			font-size: 10px;
+			font-weight: 900;
+			white-space: nowrap;
+			color: #ffffff;
+			border: 1px solid #ffffff;
+			pointer-events: none;
+			z-index: 30;
+		}
+
 		/* Join / leave notices */
 		.coop-toast {
 			position: fixed;
@@ -630,7 +678,7 @@
 	<audio id="bgSound" src="../audio/survive.mp3" loop></audio>
 
 	<!-- Controls Footer -->
-	<div class="controls-guide">Co-Op Controls: <b>WASD</b> or <b>Arrow Keys</b> | <b>M</b>: mute music | Blue: P1 (Host) · Orange: P2 · Purple: P3 · Pink: P4</div>
+	<div class="controls-guide"><b>WASD</b>/<b>Arrows</b> move · <b>1-5</b> quick chat · <b>M</b> mute · Jump on teammates' heads · Stand by a downed teammate to revive</div>
 
 	<script>
 		window.addEventListener('load', () => {

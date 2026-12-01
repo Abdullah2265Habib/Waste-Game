@@ -64,6 +64,8 @@ function overlaps(a, b) {
 
 export class CoopLevel {
     static maxStep = 0.05;
+    static REVIVE_SECONDS = 1.5;
+    static REVIVE_RANGE = 1.3;
 
     /**
      * @param {string[]|{map: string[], need?: Object, name?: string, hint?: string}} levelDef
@@ -81,6 +83,8 @@ export class CoopLevel {
         this.platesByGroup = {};        // group -> [Plate]
         this.gateState = {};            // group -> {open, pressed, required}
         this._actingActor = null;
+        this.reviveProgress = {};       // playerId -> seconds a teammate has spent reviving them
+        this.onReviveRemote = null;     // host: called with playerId when a joiner gets revived
         this.localPlayerId = localPlayerId;
         this.isNetClient = localPlayerId !== 1;
         this.onLocalRemove = null; // joiner: called with netId when it picks up / destroys an actor
@@ -300,11 +304,56 @@ export class CoopLevel {
         }
     }
 
+    /**
+     * Human towers: the living teammate whose head `me` lands on when moving to `newPos`.
+     */
+    playerBelow(me, newPos) {
+        const oldBottom = me.pos.y + me.size.y;
+        const newBottom = newPos.y + me.size.y;
+        return this.players.find(o =>
+            o !== me && o.isAlive &&
+            newPos.x + me.size.x > o.pos.x && newPos.x < o.pos.x + o.size.x &&
+            oldBottom <= o.pos.y + 0.05 && newBottom > o.pos.y
+        ) || null;
+    }
+
+    /**
+     * Revive (host only - it knows where everyone is): a living teammate standing next to a
+     * downed player for REVIVE_SECONDS brings them back.
+     */
+    _updateRevives(step) {
+        const alive = this.players.filter(p => p.isAlive);
+        this.players.forEach(p => {
+            if (p.isAlive) {
+                delete this.reviveProgress[p.playerId];
+                return;
+            }
+            const cx = p.pos.x + p.size.x / 2;
+            const cy = p.pos.y + p.size.y / 2;
+            const helped = alive.some(a => {
+                const dx = a.pos.x + a.size.x / 2 - cx;
+                const dy = a.pos.y + a.size.y / 2 - cy;
+                return dx * dx + dy * dy < CoopLevel.REVIVE_RANGE * CoopLevel.REVIVE_RANGE;
+            });
+            const progress = helped ? (this.reviveProgress[p.playerId] || 0) + step : 0;
+            if (progress >= CoopLevel.REVIVE_SECONDS) {
+                delete this.reviveProgress[p.playerId];
+                if (p.playerId === this.localPlayerId) p.revive();
+                else if (this.onReviveRemote) this.onReviveRemote(p.playerId);
+            } else if (progress > 0) {
+                this.reviveProgress[p.playerId] = progress;
+            } else {
+                delete this.reviveProgress[p.playerId];
+            }
+        });
+    }
+
     actorsAt(actor) {
         return this.actors.filter(other => other !== actor && overlaps(actor, other));
     }
 
     animate(step, localKeys, localPlayerId = this.localPlayerId) {
+        const frameStep = step;
         if (this.status != null) this.finishDelay -= step;
 
         while (step > 0) {
@@ -331,6 +380,7 @@ export class CoopLevel {
         }
 
         this._updateGates();
+        if (!this.isNetClient) this._updateRevives(frameStep);
 
         // Check if every player is dead
         if (this.allPlayersDead && this.status == null) {
@@ -396,7 +446,7 @@ export class CoopLevel {
             }
 
             // Player takes fatal hit
-            targetPlayer.isAlive = false;
+            targetPlayer.down();
 
             // Check if EVERY player is now dead
             if (this.allPlayersDead) {

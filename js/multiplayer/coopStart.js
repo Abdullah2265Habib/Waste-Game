@@ -8,6 +8,7 @@ import { CoopDOMDisplay } from './coopDisplay.js';
 import { CoopLevel } from './coopLevel.js';
 import { CoopStorage } from './coopStorage.js';
 import { PLAYER_INFO } from './coopPlayers.js';
+import { EMOTES } from './coopPlayer.js';
 import { coopNet, MAX_PLAYERS } from './network.js';
 
 const WORLD_SYNC_INTERVAL_MS = 50; // 20 Hz world snapshots from host
@@ -71,6 +72,7 @@ class CoopGameManager {
         }
 
         this._bindNetworkEvents();
+        this._bindEmoteKeys();
         this._startLevel(this.currentLevelIndex);
 
         try {
@@ -90,6 +92,15 @@ class CoopGameManager {
         if (!Array.isArray(roster)) return;
         this.roster = roster.slice();
         if (this.level) this.level.setRoster(this.roster);
+    }
+
+    _bindEmoteKeys() {
+        window.addEventListener('keydown', (event) => {
+            if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+            const n = parseInt(event.key, 10);
+            if (!(n >= 1 && n <= EMOTES.length) || !this.level) return;
+            this.level.localPlayer.setEmote(EMOTES[n - 1]);
+        });
     }
 
     _bindNetworkEvents() {
@@ -158,6 +169,17 @@ class CoopGameManager {
                     const player = this.level.getPlayer(state.id);
                     if (player) player.deserialize(state);
                 });
+                // Revive progress is timed by the host.
+                this.level.reviveProgress = data.rv || {};
+            });
+
+            // A teammate finished reviving us.
+            coopNet.on('REVIVE', (data) => {
+                if (!this.level || !data || data.lv !== this.currentLevelIndex) return;
+                if (data.playerId === this.localPlayerId && !this.level.localPlayer.isAlive) {
+                    this.level.localPlayer.revive();
+                    this._toast('You were revived! 💚');
+                }
             });
 
             // World state (hazards, coins, game status)
@@ -175,10 +197,11 @@ class CoopGameManager {
                 this._startLevel(this.currentLevelIndex);
             });
 
-            coopNet.on('RESET_TO_LEVEL_1', () => {
-                alert('⚠️ All players died! Game resetting to Level 1.');
-                this.currentLevelIndex = 0;
-                this._startLevel(0);
+            coopNet.on('RESET_TO_LEVEL_1', (data) => {
+                const index = data && Number.isInteger(data.levelIndex) ? data.levelIndex : 0;
+                alert(index === 0 ? '⚠️ Everyone went down! Back to Level 1.' : `⚠️ Everyone went down! Retrying level ${index + 1}.`);
+                this.currentLevelIndex = index;
+                this._startLevel(index);
             });
         }
 
@@ -246,9 +269,14 @@ class CoopGameManager {
 
         this.level = new CoopLevel(this.levels[index], this.difficulty, this.localPlayerId, this.roster);
         this.level.packLabel = this.pack === 'squad' ? 'Squad Level' : 'Co-Op Level';
+        const levelIndex = index;
         if (!this.isHost) {
-            const levelIndex = index;
             this.level.onLocalRemove = (id) => coopNet.send('REMOVE', { id, lv: levelIndex });
+        } else {
+            this.level.onReviveRemote = (playerId) => {
+                coopNet.send('REVIVE', { playerId, lv: levelIndex });
+                this._toast(`${PLAYER_INFO[playerId].label} is back on their feet!`);
+            };
         }
         this.lastWorldSyncAt = 0;
         this.display = new CoopDOMDisplay(
@@ -285,6 +313,7 @@ class CoopGameManager {
                     coopNet.send('PLAYERS_STATE', {
                         lv: this.currentLevelIndex,
                         roster: this.level.roster,
+                        rv: this.level.reviveProgress,
                         players: this.level.players.map(p => p.serialize())
                     });
                     // Host is the single source of truth for lava, enemies, bullets, etc.
@@ -327,11 +356,13 @@ class CoopGameManager {
 
     _handleLevelEnd(status) {
         if (status === 'lost') {
+            // Squad levels are hard: retry the same level. Classic keeps its back-to-level-1 rule.
+            const retryIndex = this.pack === 'squad' ? this.currentLevelIndex : 0;
             CoopStorage.recordBothDiedReset(this.pack);
-            coopNet.send('RESET_TO_LEVEL_1', {});
-            alert('💀 All players perished! Resetting to Level 1.');
-            this.currentLevelIndex = 0;
-            this._startLevel(0);
+            coopNet.send('RESET_TO_LEVEL_1', { levelIndex: retryIndex });
+            alert(retryIndex === 0 ? '💀 Everyone went down! Back to Level 1.' : `💀 Everyone went down! Retrying level ${retryIndex + 1}.`);
+            this.currentLevelIndex = retryIndex;
+            this._startLevel(retryIndex);
 
         } else if (status === 'won') {
             CoopStorage.recordLevelCleared(this.currentLevelIndex, this.level.collectedCoins, this.pack);

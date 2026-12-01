@@ -1,6 +1,7 @@
 'use strict';
 
 import { PLAYER_INFO } from './coopPlayers.js';
+import { CoopLevel } from './coopLevel.js';
 
 export class CoopDOMDisplay {
     static scale = 15;
@@ -51,7 +52,7 @@ export class CoopDOMDisplay {
             const name = p.playerId === 1 ? `${info.label} (Host)` : info.label;
             const you = p.playerId === this.localPlayerId ? ' <span class="you-tag">YOU</span>' : '';
             let state;
-            if (!p.isAlive) state = `💀 <span class="status-dead">DOWN</span>`;
+            if (!p.isAlive) state = `💀 <span class="status-dead">DOWN - REVIVE!</span>`;
             else if (p.hasShield) state = `🛡️ <span class="status-shield">SHIELD</span>`;
             else state = `${info.heart} <span class="status-alive">ALIVE</span>`;
             return `<span class="hud-player"><span class="badge-tag tag-p${p.playerId}">${name}</span>${you} ${state}</span>`;
@@ -94,6 +95,15 @@ export class CoopDOMDisplay {
 
                 if (!actor.isAlive) {
                     rect.classList.add('player-dead');
+                    // Revive meter: fills while a teammate stands next to the body.
+                    const progress = (this.level.reviveProgress[actor.playerId] || 0) / CoopLevel.REVIVE_SECONDS;
+                    const meter = rect.appendChild(CoopDOMDisplay.element('div', 'revive-meter'));
+                    const fill = meter.appendChild(CoopDOMDisplay.element('div', 'revive-fill'));
+                    fill.style.width = `${Math.min(100, Math.round(progress * 100))}%`;
+                }
+                if (actor.emote) {
+                    const bubble = rect.appendChild(CoopDOMDisplay.element('div', `emote-bubble tag-p${actor.playerId}`));
+                    bubble.textContent = actor.emote;
                 }
                 if (actor.hasShield) {
                     rect.classList.add('has-shield');

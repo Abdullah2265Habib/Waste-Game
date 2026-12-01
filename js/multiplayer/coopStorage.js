@@ -68,7 +68,8 @@ export const CoopStorage = {
     recordBothDiedReset(pack = 'duo') {
         const current = this.getData();
         return this.saveData({
-            ...(pack === 'squad' ? { squadLevel: 0 } : { currentLevel: 0 }),
+            // Squad retries the same level; classic goes back to level 1.
+            ...(pack === 'squad' ? {} : { currentLevel: 0 }),
             totalDeaths: (current.totalDeaths || 0) + 1,
             status: 'both_died_reset_level_1'
         });
