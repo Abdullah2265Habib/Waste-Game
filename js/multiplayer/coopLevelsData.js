@@ -5,6 +5,8 @@
  * Legend:
  *  @ : Player 1 Start (Cyan/Blue)
  *  % : Player 2 Start (Bright Orange)
+ *  & : Player 3 Start (Purple)  - optional, defaults to next to Player 1
+ *  $ : Player 4 Start (Pink)    - optional, defaults to next to Player 2
  *  o : Coin
  *  x : Wall
  *  ! : Stationary Lava

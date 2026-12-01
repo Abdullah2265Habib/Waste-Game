@@ -15,10 +15,13 @@ import { Shield } from '../bussinessLogic/actors/shield.js';
 import { Bullet } from '../bussinessLogic/actors/bullet.js';
 import { CannonBall } from '../bussinessLogic/actors/cannonBall.js';
 import { Explosion } from '../bussinessLogic/actors/explosion.js';
+import { Plate, Gate, PLATE_CHARS, GATE_CHARS } from './coopMechanics.js';
+
+// Player start markers: @ = P1 (host), % = P2, & = P3, $ = P4.
+const START_MARKERS = { '@': 1, '%': 2, '&': 3, '$': 4 };
+export const ALL_PLAYER_IDS = [1, 2, 3, 4];
 
 var coopActorChars = {
-    '@': 'p1_start',
-    '%': 'p2_start',
     o: Coin,
     '=': Lava,
     '|': Lava,
@@ -37,9 +40,10 @@ var coopActorChars = {
     'S': Shield,
 };
 
-// Moving / dangerous actors simulated ONLY by the host (Player 1) and streamed to Player 2.
-const NET_DRIVEN_KINDS = new Set(['lava', 'enemy', 'trackingEnemy', 'turret', 'cannon', 'bullet', 'cannonBall', 'explosion']);
-// Kinds included in the world snapshot (lasers are only time-synced; Player 2 runs them locally).
+// Moving / dangerous actors simulated ONLY by the host (Player 1) and streamed to the other players.
+// Plates are host-driven too: the host knows where every player stands.
+const NET_DRIVEN_KINDS = new Set(['lava', 'enemy', 'trackingEnemy', 'turret', 'cannon', 'bullet', 'cannonBall', 'explosion', 'plate']);
+// Kinds included in the world snapshot (lasers are only time-synced; joiners run them locally).
 const SYNCED_KINDS = new Set([...NET_DRIVEN_KINDS, 'laser']);
 const ANGLE_KINDS = new Set(['turret', 'cannon', 'bullet', 'cannonBall']);
 
@@ -62,12 +66,24 @@ export class CoopLevel {
     static maxStep = 0.05;
 
     /**
-     * @param {number} localPlayerId 1 = host (authoritative world), 2 = Player 2 (world streamed from host)
+     * @param {string[]|{map: string[], need?: Object, name?: string, hint?: string}} levelDef
+     *        a plan (array of rows) or a squad level object
+     * @param {number} localPlayerId 1 = host (authoritative world), 2-4 = joiner (world streamed from host)
+     * @param {number[]} roster player numbers taking part (always includes the local player)
      */
-    constructor(plan, difficulty = 'normal', localPlayerId = 1) {
+    constructor(levelDef, difficulty = 'normal', localPlayerId = 1, roster = [1, 2]) {
+        const plan = Array.isArray(levelDef) ? levelDef : levelDef.map;
+        this.name = Array.isArray(levelDef) ? null : (levelDef.name || null);
+        this.hint = Array.isArray(levelDef) ? null : (levelDef.hint || null);
+        this.gateNeed = (!Array.isArray(levelDef) && levelDef.need) || {};
+        this.gateGroupAt = new Map();   // grid index -> group letter
+        this.gateCells = {};            // group -> [{x, y}]
+        this.platesByGroup = {};        // group -> [Plate]
+        this.gateState = {};            // group -> {open, pressed, required}
+        this._actingActor = null;
         this.localPlayerId = localPlayerId;
-        this.isNetClient = localPlayerId === 2;
-        this.onLocalRemove = null; // Player 2: called with netId when it picks up / destroys an actor
+        this.isNetClient = localPlayerId !== 1;
+        this.onLocalRemove = null; // joiner: called with netId when it picks up / destroys an actor
         this._dynCounter = 0;
         this.localRemoved = new Set();
         this.width = plan[0].length;
@@ -75,8 +91,7 @@ export class CoopLevel {
         this.grid = [];
         this.actors = [];
         this.difficulty = difficulty;
-        this.p1StartPos = null;
-        this.p2StartPos = null;
+        const startPositions = {};
 
         const speedMult = difficulty === 'hardcore' ? 1.3 : difficulty === 'easy' ? 0.8 : 1.0;
 
@@ -88,10 +103,21 @@ export class CoopLevel {
                 let ch = line[x];
                 let fieldType = null;
 
-                if (ch === '@') {
-                    this.p1StartPos = new Vector(x, y);
-                } else if (ch === '%') {
-                    this.p2StartPos = new Vector(x, y);
+                if (START_MARKERS[ch]) {
+                    startPositions[START_MARKERS[ch]] = new Vector(x, y);
+                } else if (PLATE_CHARS[ch]) {
+                    const plate = new Plate(new Vector(x, y), PLATE_CHARS[ch]);
+                    (this.platesByGroup[plate.group] = this.platesByGroup[plate.group] || []).push(plate);
+                    this.actors.push(plate);
+                } else if (GATE_CHARS[ch]) {
+                    const group = GATE_CHARS[ch];
+                    fieldType = 'gate';
+                    this.gateGroupAt.set(y * this.width + x, group);
+                    const cells = (this.gateCells[group] = this.gateCells[group] || []);
+                    const gate = new Gate(new Vector(x, y), group);
+                    gate.showLabel = cells.length === 0;   // first tile of each gate shows the counter
+                    cells.push({ x, y });
+                    this.actors.push(gate);
                 } else {
                     let Actor = coopActorChars[ch];
                     if (Actor && typeof Actor === 'function') {
@@ -118,19 +144,24 @@ export class CoopLevel {
             this.grid.push(gridLine);
         }
 
-        // Fallback spawn positions if not explicitly placed
-        if (!this.p1StartPos) this.p1StartPos = new Vector(2, 2);
-        if (!this.p2StartPos) this.p2StartPos = this.p1StartPos.plus(new Vector(2, 0));
+        // Fallback spawn positions if not explicitly placed:
+        // P2 near P1, P3 next to P1, P4 next to P2.
+        if (!startPositions[1]) startPositions[1] = new Vector(2, 2);
+        if (!startPositions[2]) startPositions[2] = this._freeSpotNear(startPositions[1], [2, 3, -2, 1, -1]);
+        if (!startPositions[3]) startPositions[3] = this._freeSpotNear(startPositions[1], [1, -1, 2, -2, 3]);
+        if (!startPositions[4]) startPositions[4] = this._freeSpotNear(startPositions[2], [1, -1, 2, -2, 3]);
 
-        this.player1 = new CoopPlayer(this.p1StartPos, 1);
-        this.player2 = new CoopPlayer(this.p2StartPos, 2);
+        // All four player objects exist; only roster members are in the world.
+        this.playersById = new Map();
+        ALL_PLAYER_IDS.forEach(id => this.playersById.set(id, new CoopPlayer(startPositions[id], id)));
 
-        // Plan actors get identical IDs on both machines because both build from the same plan.
+        // Plan actors get identical IDs on every machine because all build from the same plan.
         this.actors.forEach((actor, i) => { actor.netId = 's' + i; });
         this.staticIds = this.actors.map(a => a.netId);
 
-        this.actors.push(this.player1);
-        this.actors.push(this.player2);
+        this.roster = [];
+        this.setRoster(roster);
+        this._updateGates();
 
         this.totalCoins = this.actors.filter(actor => actor.type === 'coin').length;
         this.collectedCoins = 0;
@@ -138,12 +169,43 @@ export class CoopLevel {
         this.finishDelay = null;
     }
 
+    _freeSpotNear(pos, xOffsets) {
+        for (const dx of xOffsets) {
+            const x = pos.x + dx;
+            if (x < 0 || x >= this.width) continue;
+            const row = this.grid[pos.y];
+            const above = pos.y > 0 ? this.grid[pos.y - 1] : null;
+            if (row && !row[x] && (!above || !above[x])) return new Vector(x, pos.y);
+        }
+        return pos;
+    }
+
+    /** Set which players take part. Players keep their state when they stay in the roster. */
+    setRoster(ids) {
+        const wanted = [...new Set([...(ids || []), this.localPlayerId])]
+            .filter(id => this.playersById.has(id))
+            .sort((a, b) => a - b);
+        if (wanted.join() === this.roster.join()) return false;
+        this.roster = wanted;
+        this.actors = this.actors.filter(a => a.type !== 'player');
+        wanted.forEach(id => this.actors.push(this.playersById.get(id)));
+        return true;
+    }
+
+    getPlayer(id) {
+        return this.playersById.get(id);
+    }
+
+    get player1() {
+        return this.playersById.get(1);
+    }
+
     get players() {
-        return [this.player1, this.player2];
+        return this.roster.map(id => this.playersById.get(id));
     }
 
     get localPlayer() {
-        return this.localPlayerId === 2 ? this.player2 : this.player1;
+        return this.playersById.get(this.localPlayerId);
     }
 
     /**
@@ -152,8 +214,25 @@ export class CoopLevel {
      */
     get player() {
         const alivePlayers = this.players.filter(p => p.isAlive);
-        if (alivePlayers.length === 0) return this.player1;
-        return alivePlayers[0];
+        if (alivePlayers.length === 0) return this.localPlayer;
+        const from = this._actingActor;
+        if (!from || alivePlayers.length === 1) return alivePlayers[0];
+        // Turrets, cannons and trackers go after the NEAREST player.
+        const cx = from.pos.x + from.size.x / 2;
+        const cy = from.pos.y + from.size.y / 2;
+        let best = alivePlayers[0];
+        let bestDist = Infinity;
+        alivePlayers.forEach(p => {
+            const dx = p.pos.x + p.size.x / 2 - cx;
+            const dy = p.pos.y + p.size.y / 2 - cy;
+            const d = dx * dx + dy * dy;
+            if (d < bestDist) { bestDist = d; best = p; }
+        });
+        return best;
+    }
+
+    get allPlayersDead() {
+        return this.players.length > 0 && this.players.every(p => !p.isAlive);
     }
 
     isFinished() {
@@ -172,9 +251,34 @@ export class CoopLevel {
         for (var y = yStart; y < yEnd; y++) {
             for (var x = xStart; x < xEnd; x++) {
                 var fieldType = this.grid[y][x];
+                if (fieldType === 'gate') {
+                    const state = this.gateState[this.gateGroupAt.get(y * this.width + x)];
+                    if (state && state.open) continue;
+                    return 'wall';
+                }
                 if (fieldType) return fieldType;
             }
         }
+    }
+
+    /**
+     * Gate rule (identical on every machine): open while at least `required` plates of its
+     * letter are pressed, where required = min(need, living players - 1). So a gate never needs
+     * everyone (someone must walk through), a lone survivor finds every gate open, and a gate
+     * never closes on a player standing in it.
+     */
+    _updateGates() {
+        const alive = this.players.filter(p => p.isAlive);
+        Object.keys(this.gateCells).forEach(group => {
+            const plates = this.platesByGroup[group] || [];
+            const need = Math.min(this.gateNeed[group] || plates.length, plates.length);
+            const required = Math.max(0, Math.min(need, alive.length - 1));
+            const pressed = plates.filter(p => p.pressed).length;
+            const occupied = this.gateCells[group].some(c => alive.some(p =>
+                p.pos.x + p.size.x > c.x && p.pos.x < c.x + 1 &&
+                p.pos.y + p.size.y > c.y && p.pos.y < c.y + 1));
+            this.gateState[group] = { open: pressed >= required || occupied, pressed, required };
+        });
     }
 
     _isRemotePlayer(actor) {
@@ -190,7 +294,8 @@ export class CoopLevel {
         for (var i = 0; i < this.actors.length; i++) {
             var other = this.actors[i];
             if (other == actor) continue;
-            if (isHazard && this._isRemotePlayer(other)) continue;
+            // Hazards only ever look for players (and never the remote ones).
+            if (isHazard && (other.type !== 'player' || this._isRemotePlayer(other))) continue;
             if (overlaps(actor, other)) return other;
         }
     }
@@ -205,28 +310,30 @@ export class CoopLevel {
         while (step > 0) {
             var thisStep = Math.min(step, CoopLevel.maxStep);
 
+            this._updateGates();
             // Copy: actors may add/remove themselves while acting.
             this.actors.slice().forEach((actor) => {
-                if (actor === this.player1) {
-                    if (localPlayerId === 1) {
-                        actor.act(thisStep, this, localKeys);
-                    }
-                } else if (actor === this.player2) {
-                    if (localPlayerId === 2) {
+                if (actor.type === 'player') {
+                    // Only the local player is simulated here; the others come from the network.
+                    if (actor.playerId === localPlayerId) {
                         actor.act(thisStep, this, localKeys);
                     }
                 } else if (this.isNetClient && NET_DRIVEN_KINDS.has(kindOf(actor))) {
                     this._animateNetActor(actor, thisStep);
                 } else {
+                    this._actingActor = actor;
                     actor.act(thisStep, this);
+                    this._actingActor = null;
                 }
             });
 
             step -= thisStep;
         }
 
-        // Check if both players are dead
-        if (!this.player1.isAlive && !this.player2.isAlive && this.status == null) {
+        this._updateGates();
+
+        // Check if every player is dead
+        if (this.allPlayersDead && this.status == null) {
             this.status = 'lost';
             this.finishDelay = 1.2;
         }
@@ -291,8 +398,8 @@ export class CoopLevel {
             // Player takes fatal hit
             targetPlayer.isAlive = false;
 
-            // Check if BOTH are now dead
-            if (!this.player1.isAlive && !this.player2.isAlive) {
+            // Check if EVERY player is now dead
+            if (this.allPlayersDead) {
                 if (this.status == null) {
                     this.status = 'lost';
                     this.finishDelay = 1.2;
@@ -337,6 +444,7 @@ export class CoopLevel {
             const entry = [actor.netId, kind, round2(actor.pos.x), round2(actor.pos.y)];
             if (ANGLE_KINDS.has(kind)) entry.push(round2(actor.angle || 0));
             else if (kind === 'laser' || kind === 'explosion') entry.push(round2(actor.timer || 0));
+            else if (kind === 'plate') entry.push(actor.pressed ? 1 : 0);
             list.push(entry);
         });
         return {
@@ -345,7 +453,7 @@ export class CoopLevel {
         };
     }
 
-    /** Player 2: apply the host's snapshot. */
+    /** Joiner: apply the host's snapshot. */
     applyWorld(snap) {
         if (!snap || !Array.isArray(snap.a)) return;
         const now = performance.now();
@@ -364,7 +472,8 @@ export class CoopLevel {
                 if (!actor) return;
                 actor.netId = id;
                 // Keep players drawn on top.
-                this.actors.splice(this.actors.indexOf(this.player1), 0, actor);
+                const firstPlayer = this.actors.findIndex(a => a.type === 'player');
+                this.actors.splice(firstPlayer < 0 ? this.actors.length : firstPlayer, 0, actor);
                 actor._netTarget = target;
                 actor._netSnap = target;
                 actor._netTime = now;
@@ -375,6 +484,10 @@ export class CoopLevel {
 
             if (kind === 'laser') {
                 if (Math.abs((actor.timer || 0) - extra) > 0.15) actor.timer = extra;
+                return;
+            }
+            if (kind === 'plate') {
+                actor.pressed = !!extra;
                 return;
             }
 
@@ -429,7 +542,7 @@ export class CoopLevel {
         return actor;
     }
 
-    /** Player 2: move a host-driven actor toward its latest snapshot (with short extrapolation). */
+    /** Joiner: move a host-driven actor toward its latest snapshot (with short extrapolation). */
     _animateNetActor(actor, step) {
         if (actor.type === 'explosion') {
             actor.timer = (actor.timer || 0) + step;
@@ -448,7 +561,7 @@ export class CoopLevel {
         }
     }
 
-    /** Host: Player 2 picked up / destroyed an actor on its screen. */
+    /** Host: a joiner picked up / destroyed an actor on its screen. */
     applyRemoteRemoval(netId) {
         const actor = this.actors.find(a => a.netId === netId);
         if (!actor) return;

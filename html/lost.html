@@ -179,7 +179,8 @@
                 audio.muted = true;
                 audio.play().then(() => {
                     const unmuteOnInteraction = () => {
-                        audio.muted = false;
+                        // Respect the music mute button.
+                        audio.muted = window.FateMusic ? window.FateMusic.isMuted() : false;
                         document.removeEventListener('click', unmuteOnInteraction);
                         document.removeEventListener('keydown', unmuteOnInteraction);
                         document.removeEventListener('touchstart', unmuteOnInteraction);
@@ -199,5 +200,6 @@
             }, 30000);
         };
     </script>
+    <script src="../js/musicToggle.js"></script>
 </body>
 </html>

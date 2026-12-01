@@ -1,14 +1,24 @@
 'use strict';
 
 import { LEVELS_COOP } from './coopLevelsData.js';
+import { LEVELS_SQUAD } from './coopSquadLevelsData.js';
 import { AnimationRunner } from '../frontEndRendering/animation.js';
 import { KeyTracker } from '../bussinessLogic/keyTracker.js';
 import { CoopDOMDisplay } from './coopDisplay.js';
 import { CoopLevel } from './coopLevel.js';
 import { CoopStorage } from './coopStorage.js';
-import { coopNet } from './network.js';
+import { PLAYER_INFO } from './coopPlayers.js';
+import { coopNet, MAX_PLAYERS } from './network.js';
 
 const WORLD_SYNC_INTERVAL_MS = 50; // 20 Hz world snapshots from host
+
+function parseRoster(text) {
+    const ids = String(text || '')
+        .split(',')
+        .map(n => parseInt(n, 10))
+        .filter(n => n >= 1 && n <= MAX_PLAYERS);
+    return [...new Set(ids)];
+}
 
 class CoopGameManager {
     constructor() {
@@ -16,26 +26,40 @@ class CoopGameManager {
         this.isHost = urlParams.get('host') === 'true';
         this.roomCode = (urlParams.get('room') || '').toUpperCase().trim();
         this.currentLevelIndex = parseInt(urlParams.get('level') || '0', 10);
-        this.localPlayerId = this.isHost ? 1 : 2;
+        // Level pack: 'duo' (classic 2-player levels) or 'squad' (built for 3-4 players).
+        this.pack = urlParams.get('pack') === 'squad' ? 'squad' : 'duo';
+        this.levels = this.pack === 'squad' ? LEVELS_SQUAD : LEVELS_COOP;
+        const pid = parseInt(urlParams.get('pid') || '2', 10);
+        this.localPlayerId = this.isHost ? 1 : (pid >= 2 && pid <= MAX_PLAYERS ? pid : 2);
+        // Players expected from the lobby, so everyone appears immediately.
+        this.roster = parseRoster(urlParams.get('players'));
+        if (!this.roster.includes(1)) this.roster.push(1);
+        if (!this.roster.includes(this.localPlayerId)) this.roster.push(this.localPlayerId);
         this.difficulty = localStorage.getItem('fateRunnerDifficulty') || 'normal';
 
         this.level = null;
         this.display = null;
         this.keyTracker = new KeyTracker();
         this.isRunning = false;
+        this.runId = 0;
 
-        this._setupHUDMeta();
+        this._setupHUDMeta('CONNECTING...');
         this._initNetworkAndStart();
     }
 
-    _setupHUDMeta() {
+    _roleText() {
+        const info = PLAYER_INFO[this.localPlayerId];
+        return this.isHost ? 'HOST (BLUE)' : `${info.label} (${info.color.toUpperCase()})`;
+    }
+
+    _setupHUDMeta(state) {
         const roomBadge = document.getElementById('hudRoomCode');
         if (roomBadge) roomBadge.textContent = `ROOM: ${this.roomCode}`;
 
         const roleBadge = document.getElementById('hudRole');
         if (roleBadge) {
-            roleBadge.textContent = this.isHost ? 'HOST (BLUE) - CONNECTING...' : 'PLAYER 2 (ORANGE) - CONNECTING...';
-            roleBadge.className = `hud-item role-badge ${this.isHost ? 'role-host' : 'role-p2'}`;
+            roleBadge.textContent = `${this._roleText()} - ${state}`;
+            roleBadge.className = `hud-item role-badge role-p${this.localPlayerId}`;
         }
     }
 
@@ -54,22 +78,30 @@ class CoopGameManager {
                 await coopNet.createRoom(this.roomCode);
             } else {
                 // Host may still be loading its game page, so wait longer than in the lobby.
-                await coopNet.joinRoom(this.roomCode, 3, { waitForHostMs: 30000 });
+                await coopNet.joinRoom(this.roomCode, 3, { waitForHostMs: 30000, playerId: this.localPlayerId });
             }
         } catch (e) {
             console.warn('[CoopGameManager] Network connect notice:', e);
-            this._showDisconnectModal(true);
+            this._showDisconnectModal(true, e && e.code === 'ROOM_FULL' ? e.message : null);
         }
     }
 
+    _applyRoster(roster) {
+        if (!Array.isArray(roster)) return;
+        this.roster = roster.slice();
+        if (this.level) this.level.setRoster(this.roster);
+    }
+
     _bindNetworkEvents() {
-        coopNet.on('connected', () => {
-            console.log('[CoopGameManager] Partner connected via', coopNet.transportMode);
+        coopNet.on('connected', (info) => {
+            console.log('[CoopGameManager] Connected via', coopNet.transportMode);
             this._showDisconnectModal(false);
-            const roleBadge = document.getElementById('hudRole');
-            if (roleBadge) {
-                roleBadge.textContent = this.isHost ? 'HOST (BLUE) - ONLINE' : 'PLAYER 2 (ORANGE) - ONLINE';
+            // The host may hand us a different slot than the lobby did (e.g. it was taken).
+            if (!this.isHost && info && info.playerId && info.playerId !== this.localPlayerId) {
+                this.localPlayerId = info.playerId;
+                this._startLevel(this.currentLevelIndex);
             }
+            this._setupHUDMeta('ONLINE');
         });
 
         // Ping tracker
@@ -80,28 +112,55 @@ class CoopGameManager {
         });
 
         if (this.isHost) {
-            // Host receives Orange Player 2's direct position and state
-            coopNet.on('P2_STATE', (state) => {
-                if (this.level && this.level.player2 && state) {
-                    this.level.player2.deserialize(state);
-                }
+            coopNet.on('PLAYER_JOINED', (data, meta) => {
+                this._applyRoster(coopNet.getRoster());
+                coopNet.broadcastRoster();
+                // Someone joining from the lobby while we're in-game: send them straight in.
+                coopNet.sendTo(meta.from, 'START_GAME', {
+                    roomCode: this.roomCode,
+                    level: this.currentLevelIndex,
+                    pack: this.pack,
+                    players: coopNet.getRoster()
+                });
+                this._toast(`${PLAYER_INFO[data.playerId].label} joined`);
             });
 
-            // Player 2 picked up a coin / shield (or its shield destroyed a projectile).
-            coopNet.on('P2_REMOVE', (data) => {
+            coopNet.on('PLAYER_LEFT', (data) => {
+                this._applyRoster(coopNet.getRoster());
+                coopNet.broadcastRoster();
+                this._toast(`${PLAYER_INFO[data.playerId].label} left the game`);
+            });
+
+            // A joiner's own position and state.
+            coopNet.on('PLAYER_STATE', (state, meta) => {
+                if (!this.level || !state || !meta.playerId) return;
+                if (state.lv !== undefined && state.lv !== this.currentLevelIndex) return;
+                if (!this.level.roster.includes(meta.playerId)) this._applyRoster(coopNet.getRoster());
+                const player = this.level.getPlayer(meta.playerId);
+                if (player) player.deserialize(state);
+            });
+
+            // A joiner picked up a coin / shield (or its shield destroyed a projectile).
+            coopNet.on('REMOVE', (data) => {
                 if (this.level && data && data.id && data.lv === this.currentLevelIndex) {
                     this.level.applyRemoteRemoval(data.id);
                 }
             });
         } else {
-            // Player 2 receives Host Player 1's direct position and state
-            coopNet.on('P1_STATE', (state) => {
-                if (this.level && this.level.player1 && state) {
-                    this.level.player1.deserialize(state);
-                }
+            coopNet.on('roster', (roster) => this._applyRoster(roster));
+
+            // Every other player's position and state, relayed by the host.
+            coopNet.on('PLAYERS_STATE', (data) => {
+                if (!this.level || !data || data.lv !== this.currentLevelIndex) return;
+                if (Array.isArray(data.roster)) this._applyRoster(data.roster);
+                (data.players || []).forEach(state => {
+                    if (!state || state.id === this.localPlayerId) return;
+                    const player = this.level.getPlayer(state.id);
+                    if (player) player.deserialize(state);
+                });
             });
 
-            // Player 2 receives World state (coins, game status)
+            // World state (hazards, coins, game status)
             coopNet.on('WORLD_SYNC', (data) => {
                 if (!this.level || !data) return;
                 // Ignore snapshots from a different level (in flight during a level change).
@@ -117,17 +176,16 @@ class CoopGameManager {
             });
 
             coopNet.on('RESET_TO_LEVEL_1', () => {
-                alert('⚠️ Both players died! Game resetting to Level 1.');
+                alert('⚠️ All players died! Game resetting to Level 1.');
                 this.currentLevelIndex = 0;
                 this._startLevel(0);
             });
         }
 
         coopNet.on('disconnected', () => {
-            const roleBadge = document.getElementById('hudRole');
-            if (roleBadge) roleBadge.textContent = this.isHost ? 'HOST (BLUE) - RECONNECTING...' : 'PLAYER 2 (ORANGE) - RECONNECTING...';
+            this._setupHUDMeta('RECONNECTING...');
             // Short drops are normal (lobby -> game page switch, mobile network hiccups);
-            // only show the modal if the partner does not come back.
+            // only show the modal if nobody comes back.
             clearTimeout(this._disconnectTimer);
             this._disconnectTimer = setTimeout(() => {
                 if (!coopNet.isConnected) this._showDisconnectModal(true);
@@ -135,46 +193,80 @@ class CoopGameManager {
         });
     }
 
-    _showDisconnectModal(show) {
+    _toast(text, durationMs = 3000, isHint = false) {
+        let box = document.getElementById('coopToast');
+        if (!box) {
+            box = document.createElement('div');
+            box.id = 'coopToast';
+            box.className = 'coop-toast';
+            box.setAttribute('role', 'status');
+            document.body.appendChild(box);
+        }
+        box.textContent = text;
+        box.classList.toggle('hint', isHint);
+        box.classList.add('visible');
+        clearTimeout(this._toastTimer);
+        this._toastTimer = setTimeout(() => box.classList.remove('visible'), durationMs);
+    }
+
+    _showDisconnectModal(show, message = null) {
         if (!show) clearTimeout(this._disconnectTimer);
         const overlay = document.getElementById('disconnectModal');
         if (overlay) overlay.classList.toggle('active', show);
-        if (show) {
-            const roleBadge = document.getElementById('hudRole');
-            if (roleBadge) roleBadge.textContent = 'DISCONNECTED';
+        if (!show) return;
+
+        const title = document.getElementById('disconnectTitle');
+        const text = document.getElementById('disconnectText');
+        if (title) title.textContent = this.isHost ? 'Everyone Left' : 'Host Disconnected';
+        if (text) {
+            text.textContent = message || (this.isHost
+                ? 'All other players left the session or lost their connection.'
+                : 'The host left the game session or the network connection was lost.');
         }
+        const roleBadge = document.getElementById('hudRole');
+        if (roleBadge) roleBadge.textContent = 'DISCONNECTED';
     }
 
     _startLevel(index) {
+        // Stop the previous frame loop before starting a new one.
+        this.isRunning = false;
+        const runId = ++this.runId;
+
         if (this.display) {
             this.display.clear();
+            this.display = null;
         }
 
-        if (index >= LEVELS_COOP.length) {
-            alert('🏆 VICTORY! You and your partner have conquered all Co-Op levels!');
-            CoopStorage.recordLevelCleared(index - 1, 0);
+        if (index >= this.levels.length) {
+            alert(`🏆 VICTORY! Your team has conquered all ${this.pack === 'squad' ? 'Squad' : 'Co-Op'} levels!`);
+            CoopStorage.recordLevelCleared(index - 1, 0, this.pack);
             window.location.href = 'coopLobby.html';
             return;
         }
 
-        this.level = new CoopLevel(LEVELS_COOP[index], this.difficulty, this.localPlayerId);
+        this.level = new CoopLevel(this.levels[index], this.difficulty, this.localPlayerId, this.roster);
+        this.level.packLabel = this.pack === 'squad' ? 'Squad Level' : 'Co-Op Level';
         if (!this.isHost) {
             const levelIndex = index;
-            this.level.onLocalRemove = (id) => coopNet.send('P2_REMOVE', { id, lv: levelIndex });
+            this.level.onLocalRemove = (id) => coopNet.send('REMOVE', { id, lv: levelIndex });
         }
         this.lastWorldSyncAt = 0;
         this.display = new CoopDOMDisplay(
             document.body,
             this.level,
             index,
-            LEVELS_COOP.length,
+            this.levels.length,
             this.localPlayerId
         );
+
+        if (this.level.hint) {
+            this._toast(`${this.level.name}: ${this.level.hint}`, 8000, true);
+        }
 
         this.isRunning = true;
 
         const frameStep = (step) => {
-            if (!this.isRunning) return false;
+            if (!this.isRunning || runId !== this.runId) return false;
 
             const myKeys = {
                 left: !!this.keyTracker.keys.left,
@@ -183,14 +275,18 @@ class CoopGameManager {
                 down: !!this.keyTracker.keys.down
             };
 
-            if (this.isHost) {
-                // Host runs local physics for Player 1 and world hazards
-                this.level.animate(step, myKeys, 1);
-                this.display.drawFrame();
+            // Everyone simulates only their own player; the host also runs the world.
+            this.level.animate(step, myKeys, this.localPlayerId);
+            this.display.drawFrame();
 
-                // Broadcast Player 1 state and World state
-                if (coopNet.isConnected && this.level.player1) {
-                    coopNet.send('P1_STATE', this.level.player1.serialize());
+            if (this.isHost) {
+                if (coopNet.isConnected) {
+                    // Every player's state, so joiners see each other too.
+                    coopNet.send('PLAYERS_STATE', {
+                        lv: this.currentLevelIndex,
+                        roster: this.level.roster,
+                        players: this.level.players.map(p => p.serialize())
+                    });
                     // Host is the single source of truth for lava, enemies, bullets, etc.
                     const now = performance.now();
                     if (now - this.lastWorldSyncAt >= WORLD_SYNC_INTERVAL_MS) {
@@ -211,16 +307,14 @@ class CoopGameManager {
                     return false;
                 }
             } else {
-                // Player 2 runs local physics for Player 2 and world hazards
-                this.level.animate(step, myKeys, 2);
-                this.display.drawFrame();
-
-                // Send Player 2 position and movement to Host
-                if (coopNet.isConnected && this.level.player2) {
-                    coopNet.send('P2_STATE', this.level.player2.serialize());
+                if (coopNet.isConnected) {
+                    const state = this.level.localPlayer.serialize();
+                    state.lv = this.currentLevelIndex;
+                    coopNet.send('PLAYER_STATE', state);
                 }
 
                 if (this.level.isFinished()) {
+                    // Wait for the host's LEVEL_CHANGE / RESET_TO_LEVEL_1.
                     this.isRunning = false;
                     this.display.clear();
                     return false;
@@ -233,14 +327,14 @@ class CoopGameManager {
 
     _handleLevelEnd(status) {
         if (status === 'lost') {
-            CoopStorage.recordBothDiedReset();
+            CoopStorage.recordBothDiedReset(this.pack);
             coopNet.send('RESET_TO_LEVEL_1', {});
-            alert('💀 Both players perished! Resetting to Level 1.');
+            alert('💀 All players perished! Resetting to Level 1.');
             this.currentLevelIndex = 0;
             this._startLevel(0);
 
         } else if (status === 'won') {
-            CoopStorage.recordLevelCleared(this.currentLevelIndex, this.level.collectedCoins);
+            CoopStorage.recordLevelCleared(this.currentLevelIndex, this.level.collectedCoins, this.pack);
             this.currentLevelIndex++;
             coopNet.send('LEVEL_CHANGE', { levelIndex: this.currentLevelIndex });
             this._startLevel(this.currentLevelIndex);

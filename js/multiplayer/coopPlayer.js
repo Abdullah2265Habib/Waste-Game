@@ -9,7 +9,7 @@ export class CoopPlayer {
     static climbSpeed = 8;
 
     constructor(pos, playerId = 1) {
-        this.playerId = playerId; // 1 = Host (Blue), 2 = Player 2 (Bright Orange)
+        this.playerId = playerId; // 1 = Host (Blue), 2 = Orange, 3 = Purple, 4 = Pink
         this.pos = pos.plus(new Vector(0, -0.5));
         this.size = new Vector(0.5, 1);
         this.speed = new Vector(0, 0);

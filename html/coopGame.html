@@ -45,6 +45,30 @@
 			border-radius: 40px;
 			z-index: 1000;
 			min-width: 800px;
+			max-width: calc(100vw - 110px);
+			flex-wrap: wrap;
+			row-gap: 6px;
+		}
+
+		.hud-players {
+			display: flex;
+			gap: 14px;
+			flex-wrap: wrap;
+		}
+
+		.hud-player {
+			display: inline-flex;
+			align-items: center;
+			gap: 4px;
+			white-space: nowrap;
+		}
+
+		.you-tag {
+			font-size: 0.65rem;
+			padding: 1px 5px;
+			border-radius: 6px;
+			background: #ffffff;
+			color: #111;
 		}
 
 		.hud-item {
@@ -72,7 +96,8 @@
 			letter-spacing: 1px;
 		}
 
-		.role-host {
+		.role-host,
+		.role-p1 {
 			background: #004bd7;
 			color: #00E5FF;
 			border: 1px solid #00E5FF;
@@ -82,6 +107,18 @@
 			background: #e65100;
 			color: #FFE0B2;
 			border: 1px solid #FF7700;
+		}
+
+		.role-p3 {
+			background: #5b1fa8;
+			color: #E9D5FF;
+			border: 1px solid #B76BFF;
+		}
+
+		.role-p4 {
+			background: #a3126f;
+			color: #FFE0F4;
+			border: 1px solid #FF5CC8;
 		}
 
 		.badge-tag {
@@ -99,6 +136,16 @@
 		.tag-p2 {
 			background: #d84315;
 			color: #ffcc80;
+		}
+
+		.tag-p3 {
+			background: #5b1fa8;
+			color: #E9D5FF;
+		}
+
+		.tag-p4 {
+			background: #a3126f;
+			color: #FFE0F4;
 		}
 
 		.status-alive {
@@ -144,7 +191,7 @@
 		}
 
 		/* PLAYER 1: CYAN / BLUE */
-		.player.player-blue {
+		.player.player-p1 {
 			background: linear-gradient(135deg, #00d2ff, #004bd7) !important;
 			border-radius: 4px;
 			box-shadow: 0 0 16px #00d2ff !important;
@@ -152,10 +199,26 @@
 		}
 
 		/* PLAYER 2: BRIGHT ORANGE (High-contrast Neon Glow) */
-		.player.player-orange {
+		.player.player-p2 {
 			background: linear-gradient(135deg, #ff9900, #ff4400) !important;
 			border-radius: 4px;
 			box-shadow: 0 0 18px #ff7700, 0 0 30px rgba(255, 119, 0, 0.7) !important;
+			transition: height 0.1s ease, top 0.1s ease;
+		}
+
+		/* PLAYER 3: PURPLE */
+		.player.player-p3 {
+			background: linear-gradient(135deg, #c48bff, #6a1fd1) !important;
+			border-radius: 4px;
+			box-shadow: 0 0 16px #b76bff !important;
+			transition: height 0.1s ease, top 0.1s ease;
+		}
+
+		/* PLAYER 4: PINK */
+		.player.player-p4 {
+			background: linear-gradient(135deg, #ff8ad8, #d10f8c) !important;
+			border-radius: 4px;
+			box-shadow: 0 0 16px #ff5cc8 !important;
 			transition: height 0.1s ease, top 0.1s ease;
 		}
 
@@ -190,6 +253,104 @@
 			color: #ffffff;
 			border: 1px solid #ff7700;
 			text-shadow: 0 0 4px #ff7700;
+		}
+
+		.player-tag.tag-p3 {
+			background: rgba(91, 31, 168, 0.85);
+			color: #ffffff;
+			border: 1px solid #b76bff;
+		}
+
+		.player-tag.tag-p4 {
+			background: rgba(163, 18, 111, 0.85);
+			color: #ffffff;
+			border: 1px solid #ff5cc8;
+		}
+
+		/* Squad mechanics: pressure plates & gates (one colour per letter) */
+		.group-a { --group-color: #FFD54F; }
+		.group-b { --group-color: #4DD0E1; }
+		.group-d { --group-color: #FF7043; }
+		.group-f { --group-color: #E040FB; }
+
+		.background td.gate {
+			background: transparent;
+		}
+
+		.actor.plate {
+			background: var(--group-color) !important;
+			border-radius: 3px 3px 0 0;
+			opacity: 0.55;
+			z-index: 6;
+		}
+
+		.actor.plate.pressed {
+			opacity: 1;
+			transform: scaleY(0.5);
+			transform-origin: bottom;
+			box-shadow: 0 0 12px var(--group-color);
+		}
+
+		.actor.gate {
+			z-index: 7;
+			box-sizing: border-box;
+		}
+
+		.actor.gate.gate-closed {
+			background: repeating-linear-gradient(90deg, var(--group-color) 0 3px, rgba(20, 20, 20, 0.85) 3px 7px) !important;
+			border: 1px solid var(--group-color);
+		}
+
+		.actor.gate.gate-open {
+			background: transparent !important;
+			border: 1px dashed var(--group-color);
+			opacity: 0.45;
+		}
+
+		.gate-label {
+			position: absolute;
+			bottom: calc(100% + 2px);
+			left: 50%;
+			transform: translateX(-50%);
+			background: rgba(0, 0, 0, 0.85);
+			color: var(--group-color);
+			border: 1px solid var(--group-color);
+			border-radius: 4px;
+			font-size: 9px;
+			font-weight: 900;
+			padding: 0 4px;
+			white-space: nowrap;
+			pointer-events: none;
+		}
+
+		.coop-toast.hint {
+			max-width: min(640px, calc(100vw - 40px));
+			white-space: normal;
+			text-align: center;
+			font-weight: normal;
+		}
+
+		/* Join / leave notices */
+		.coop-toast {
+			position: fixed;
+			top: 90px;
+			left: 50%;
+			transform: translate(-50%, -10px);
+			background: rgba(10, 25, 10, 0.95);
+			border: 1px solid #36FF01;
+			color: #fff;
+			padding: 8px 18px;
+			border-radius: 18px;
+			font-weight: bold;
+			opacity: 0;
+			pointer-events: none;
+			transition: opacity 0.25s ease, transform 0.25s ease;
+			z-index: 2000;
+		}
+
+		.coop-toast.visible {
+			opacity: 1;
+			transform: translate(-50%, 0);
 		}
 
 		.player.has-shield {
@@ -451,8 +612,7 @@
 		<div class="hud-item" id="hudRoomCode" style="color: #FFD700; font-family: monospace;">ROOM: ----</div>
 		<div class="hud-item hud-level" id="hudLevel">Co-Op Level 1</div>
 		<div class="hud-item hud-coins" id="hudCoins">🪙 0 / 0</div>
-		<div class="hud-item" id="hudP1Status"><span class="badge-tag tag-p1">P1</span> 💚 ALIVE</div>
-		<div class="hud-item" id="hudP2Status"><span class="badge-tag tag-p2">P2</span> 🧡 ALIVE</div>
+		<div class="hud-item hud-players" id="hudPlayers"></div>
 		<div class="hud-item role-badge" id="hudRole">ROLE</div>
 		<div class="hud-item" id="hudPing" style="color: #a5d6a7; font-size: 0.9rem;">📶 --ms</div>
 	</div>
@@ -460,8 +620,8 @@
 	<!-- Disconnect Modal -->
 	<div class="modal-overlay" id="disconnectModal">
 		<div class="modal-card">
-			<h2 style="color: #ff5555; margin-bottom: 15px;">Partner Disconnected</h2>
-			<p style="color: #ccc; margin-bottom: 25px;">The other player left the game session or network connection was lost.</p>
+			<h2 id="disconnectTitle" style="color: #ff5555; margin-bottom: 15px;">Disconnected</h2>
+			<p id="disconnectText" style="color: #ccc; margin-bottom: 25px;">The network connection was lost.</p>
 			<button onclick="window.location.href='coopLobby.html'" style="background: #296C02; color: #fff; padding: 10px 30px; border-radius: 25px; border: none; cursor: pointer; font-size: 1.1rem;">Return to Lobby</button>
 		</div>
 	</div>
@@ -470,7 +630,7 @@
 	<audio id="bgSound" src="../audio/survive.mp3" loop></audio>
 
 	<!-- Controls Footer -->
-	<div class="controls-guide">Co-Op Controls: <b>WASD</b> or <b>Arrow Keys</b> | Blue: P1 (Host) | Orange: P2</div>
+	<div class="controls-guide">Co-Op Controls: <b>WASD</b> or <b>Arrow Keys</b> | <b>M</b>: mute music | Blue: P1 (Host) · Orange: P2 · Purple: P3 · Pink: P4</div>
 
 	<script>
 		window.addEventListener('load', () => {
@@ -489,6 +649,7 @@
 			}
 		});
 	</script>
+	<script src="../js/musicToggle.js"></script>
 	<script type="module" src="../js/multiplayer/coopStart.js"></script>
 </body>
 

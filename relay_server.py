@@ -20,18 +20,10 @@ import tornado.websocket
 PORT = 8080
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Active game rooms
-# Format: {
-#   room_code: {
-#       "host": WebSocketHandler or None,
-#       "client": WebSocketHandler or None,
-#       "created_at": timestamp,
-#       "host_disconnect_time": timestamp or None,
-#       "client_disconnect_time": timestamp or None
-#   }
-# }
+# Active game rooms: { room_code: {"host": handler|None, "host_gone_at": ts|None, "clients": {client_id: handler}} }
 ROOMS = {}
 CLEANUP_GRACE_SECONDS = 30  # Allow 30 seconds for page navigation (Lobby -> Game)
+MAX_CLIENTS_PER_ROOM = 8    # the game itself caps players at 4
 
 
 def get_local_ip():
@@ -48,7 +40,25 @@ def get_local_ip():
     return ip
 
 
+def safe_send(handler, message):
+    if handler is None or handler.ws_connection is None:
+        return
+    try:
+        handler.write_message(message if isinstance(message, str) else json.dumps(message))
+    except Exception as e:
+        print(f"[Relay] Send error: {e}")
+
+
 class RelayWebSocketHandler(tornado.websocket.WebSocketHandler):
+    """
+    Routes co-op traffic for rooms of up to 4 players (the game does the join handshake):
+      host   -> CREATE_ROOM {roomCode}          -> ROOM_CREATED
+      client -> JOIN_ROOM {roomCode, clientId}  -> JOINED_ROOM | ROOM_NOT_FOUND
+      client packets go to the host (with "from" = clientId)
+      host packets go to one client ("to") or are broadcast to all clients
+      closes are reported as PEER_GONE (to host) / HOST_GONE (to clients)
+    """
+
     def check_origin(self, origin):
         # Allow connections from any origin (local IP, localhost, or tunnel)
         return True
@@ -56,6 +66,7 @@ class RelayWebSocketHandler(tornado.websocket.WebSocketHandler):
     def open(self):
         self.room_code = None
         self.role = None  # 'host' or 'client'
+        self.client_id = None
         print(f"[WebSocket] New connection from {self.request.remote_ip}")
 
     def on_message(self, raw_message):
@@ -63,160 +74,85 @@ class RelayWebSocketHandler(tornado.websocket.WebSocketHandler):
             msg = json.loads(raw_message)
         except Exception:
             return
+        if not isinstance(msg, dict):
+            return
 
         msg_type = msg.get("type")
-        payload = msg.get("payload", {})
-        code = (msg.get("roomCode") or payload.get("roomCode") or "").upper().strip()
 
-        # 1. CREATE OR RECONNECT ROOM AS HOST
+        if msg_type == "KEEPALIVE":
+            return
+
         if msg_type == "CREATE_ROOM":
             self.role = "host"
-            self.room_code = code
-            now = time.time()
-
-            if self.room_code in ROOMS:
-                room = ROOMS[self.room_code]
-                room["host"] = self
-                room["host_disconnect_time"] = None
-                print(f"[Relay] Host reconnected to existing room: {self.room_code}")
-            else:
-                ROOMS[self.room_code] = {
-                    "host": self,
-                    "client": None,
-                    "created_at": now,
-                    "host_disconnect_time": None,
-                    "client_disconnect_time": None
-                }
+            self.room_code = str(msg.get("roomCode") or "").upper().strip()
+            room = ROOMS.get(self.room_code)
+            if room is None:
+                room = {"host": None, "host_gone_at": None, "clients": {}}
+                ROOMS[self.room_code] = room
                 print(f"[Relay] Room created by Host: {self.room_code}")
-
-            self.write_message(json.dumps({
-                "type": "ROOM_CREATED",
-                "roomCode": self.room_code
-            }))
-
-            # If client was already connected and waiting
-            client = ROOMS[self.room_code].get("client")
-            if client:
-                self.write_message(json.dumps({
-                    "type": "PLAYER_JOINED",
-                    "playerId": 2,
-                    "name": "Player 2 (Orange)"
-                }))
-                client.write_message(json.dumps({
-                    "type": "HOST_ACK",
-                    "roomCode": self.room_code
-                }))
+            else:
+                print(f"[Relay] Host reconnected to room: {self.room_code}")
+            room["host"] = self
+            room["host_gone_at"] = None
+            safe_send(self, {"type": "ROOM_CREATED", "roomCode": self.room_code})
             return
 
-        # 2. JOIN ROOM AS CLIENT
         if msg_type == "JOIN_ROOM":
             self.role = "client"
-            self.room_code = code
-
-            if self.room_code not in ROOMS:
+            self.room_code = str(msg.get("roomCode") or "").upper().strip()
+            self.client_id = str(msg.get("clientId") or id(self))
+            room = ROOMS.get(self.room_code)
+            if room is None:
                 print(f"[Relay] Join rejected - room not found: {self.room_code}")
-                self.write_message(json.dumps({
-                    "type": "ROOM_NOT_FOUND",
-                    "roomCode": self.room_code,
-                    "message": "Room not found. Check code and verify host is waiting."
-                }))
+                safe_send(self, {"type": "ROOM_NOT_FOUND", "roomCode": self.room_code})
                 return
-
-            room = ROOMS[self.room_code]
-            room["client"] = self
-            room["client_disconnect_time"] = None
-            print(f"[Relay] Client joined room: {self.room_code}")
-
-            # Notify client they are connected
-            self.write_message(json.dumps({
-                "type": "HOST_ACK",
-                "roomCode": self.room_code
-            }))
-
-            # Notify host that player 2 joined
-            if room["host"]:
-                room["host"].write_message(json.dumps({
-                    "type": "PLAYER_JOINED",
-                    "playerId": 2,
-                    "name": "Player 2 (Orange)"
-                }))
+            if len(room["clients"]) >= MAX_CLIENTS_PER_ROOM and self.client_id not in room["clients"]:
+                safe_send(self, {"type": "ROOM_NOT_FOUND", "roomCode": self.room_code, "message": "Room is full."})
+                return
+            room["clients"][self.client_id] = self
+            print(f"[Relay] Client joined room {self.room_code} ({len(room['clients'])} connected)")
+            safe_send(self, {"type": "JOINED_ROOM", "roomCode": self.room_code})
             return
 
-        # 3. PING / HEARTBEAT
-        if msg_type == "PING":
-            self.write_message(json.dumps({
-                "type": "PONG",
-                "time": msg.get("time") or payload.get("time")
-            }))
+        room = ROOMS.get(self.room_code) if self.room_code else None
+        if room is None:
             return
 
-        # 4. GAME PACKET RELAY (Bidirectional)
-        if self.room_code and self.room_code in ROOMS:
-            room = ROOMS[self.room_code]
-            target = None
-            if self.role == "host":
-                target = room.get("client")
-            elif self.role == "client":
-                target = room.get("host")
-
-            if target and target.ws_connection:
-                try:
-                    target.write_message(raw_message)
-                except Exception as e:
-                    print(f"[Relay] Error relaying message: {e}")
+        if self.role == "host":
+            target = msg.get("to")
+            if target:
+                safe_send(room["clients"].get(target), raw_message)
+            else:
+                for client in list(room["clients"].values()):
+                    safe_send(client, raw_message)
+        elif self.role == "client":
+            msg["from"] = self.client_id
+            safe_send(room["host"], msg)
 
     def on_close(self):
         print(f"[WebSocket] Connection closed for {self.role} in room {self.room_code}")
-        if not self.room_code or self.room_code not in ROOMS:
+        room = ROOMS.get(self.room_code) if self.room_code else None
+        if room is None:
             return
 
-        room = ROOMS[self.room_code]
-        now = time.time()
-
-        # Ignore a late close from a stale socket (e.g. the lobby page) that was already replaced.
+        # Ignore a late close from a stale socket that was already replaced.
         if self.role == "host" and room["host"] is self:
             room["host"] = None
-            room["host_disconnect_time"] = now
-            # Inform client about temporary disconnection
-            if room["client"] and room["client"].ws_connection:
-                room["client"].write_message(json.dumps({
-                    "type": "PEER_DISCONNECTED",
-                    "role": "host"
-                }))
-        elif self.role == "client" and room["client"] is self:
-            room["client"] = None
-            room["client_disconnect_time"] = now
-            # Inform host about client disconnect
-            if room["host"] and room["host"].ws_connection:
-                room["host"].write_message(json.dumps({
-                    "type": "PLAYER_LEFT"
-                }))
+            room["host_gone_at"] = time.time()
+            for client in list(room["clients"].values()):
+                safe_send(client, {"type": "HOST_GONE"})
+        elif self.role == "client" and room["clients"].get(self.client_id) is self:
+            del room["clients"][self.client_id]
+            safe_send(room["host"], {"type": "PEER_GONE", "from": self.client_id})
 
 
 def cleanup_stale_rooms():
-    """Periodically removes rooms where both host and client are disconnected beyond grace time."""
+    """Removes rooms whose host has been gone longer than the grace period."""
     now = time.time()
-    to_delete = []
-
     for code, room in list(ROOMS.items()):
-        host_gone = room["host"] is None
-        client_gone = room["client"] is None
-
-        # If both are gone
-        if host_gone and client_gone:
-            h_time = room["host_disconnect_time"] or 0
-            c_time = room["client_disconnect_time"] or 0
-            if (now - max(h_time, c_time)) > CLEANUP_GRACE_SECONDS:
-                to_delete.append(code)
-        # If host abandoned room for more than grace period
-        elif host_gone:
-            h_time = room["host_disconnect_time"] or 0
-            if (now - h_time) > CLEANUP_GRACE_SECONDS:
-                to_delete.append(code)
-
-    for code in to_delete:
-        print(f"[Relay] Cleaning up expired room: {code}")
-        del ROOMS[code]
+        if room["host"] is None and (now - (room["host_gone_at"] or 0)) > CLEANUP_GRACE_SECONDS:
+            print(f"[Relay] Cleaning up expired room: {code}")
+            del ROOMS[code]
 
 
 def make_app():

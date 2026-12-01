@@ -9,6 +9,8 @@ export const CoopStorage = {
             isHost: false,
             currentLevel: 0,
             maxLevelCleared: 0,
+            squadLevel: 0,          // progress in the 3-4 player Squad pack
+            squadMaxCleared: 0,
             totalCoinsCollected: 0,
             totalDeaths: 0,
             lastPlayed: new Date().toISOString(),
@@ -42,24 +44,31 @@ export const CoopStorage = {
         }
     },
 
-    recordLevelCleared(levelIndex, coinsInLevel = 0) {
+    /** Level to resume from for a pack ('duo' | 'squad'). */
+    getLevel(pack = 'duo') {
+        const data = this.getData();
+        return (pack === 'squad' ? data.squadLevel : data.currentLevel) || 0;
+    },
+
+    recordLevelCleared(levelIndex, coinsInLevel = 0, pack = 'duo') {
         const current = this.getData();
         const nextLevel = levelIndex + 1;
-        const newMax = Math.max(current.maxLevelCleared, nextLevel);
         const updatedCoins = (current.totalCoinsCollected || 0) + coinsInLevel;
+        const progress = pack === 'squad'
+            ? { squadLevel: nextLevel, squadMaxCleared: Math.max(current.squadMaxCleared || 0, nextLevel) }
+            : { currentLevel: nextLevel, maxLevelCleared: Math.max(current.maxLevelCleared, nextLevel) };
 
         return this.saveData({
-            currentLevel: nextLevel,
-            maxLevelCleared: newMax,
+            ...progress,
             totalCoinsCollected: updatedCoins,
             status: 'level_cleared'
         });
     },
 
-    recordBothDiedReset() {
+    recordBothDiedReset(pack = 'duo') {
         const current = this.getData();
         return this.saveData({
-            currentLevel: 0,
+            ...(pack === 'squad' ? { squadLevel: 0 } : { currentLevel: 0 }),
             totalDeaths: (current.totalDeaths || 0) + 1,
             status: 'both_died_reset_level_1'
         });

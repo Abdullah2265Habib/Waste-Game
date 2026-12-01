@@ -1,5 +1,7 @@
 'use strict';
 
+import { PLAYER_INFO } from './coopPlayers.js';
+
 export class CoopDOMDisplay {
     static scale = 15;
 
@@ -25,7 +27,10 @@ export class CoopDOMDisplay {
 
     _setupHUD() {
         const hudLevel = document.getElementById('hudLevel');
-        if (hudLevel) hudLevel.textContent = `Co-Op Level ${this.currentLevelIndex + 1} / ${this.totalLevels}`;
+        if (hudLevel) {
+            const name = this.level.name ? `: ${this.level.name}` : '';
+            hudLevel.textContent = `${this.level.packLabel || 'Co-Op Level'} ${this.currentLevelIndex + 1} / ${this.totalLevels}${name}`;
+        }
 
         this._updateCoinsDisplay();
         this._updatePlayerStatusDisplay();
@@ -39,28 +44,22 @@ export class CoopDOMDisplay {
     }
 
     _updatePlayerStatusDisplay() {
-        const p1StatusElem = document.getElementById('hudP1Status');
-        if (p1StatusElem && this.level.player1) {
-            const p1 = this.level.player1;
-            if (!p1.isAlive) {
-                p1StatusElem.innerHTML = `<span class="badge-tag tag-p1">P1 (Host)</span> 💀 <span class="status-dead">DOWN</span>`;
-            } else if (p1.hasShield) {
-                p1StatusElem.innerHTML = `<span class="badge-tag tag-p1">P1 (Host)</span> 🛡️ <span class="status-shield">SHIELD</span>`;
-            } else {
-                p1StatusElem.innerHTML = `<span class="badge-tag tag-p1">P1 (Host)</span> 💚 <span class="status-alive">ALIVE</span>`;
-            }
-        }
-
-        const p2StatusElem = document.getElementById('hudP2Status');
-        if (p2StatusElem && this.level.player2) {
-            const p2 = this.level.player2;
-            if (!p2.isAlive) {
-                p2StatusElem.innerHTML = `<span class="badge-tag tag-p2">P2</span> 💀 <span class="status-dead">DOWN</span>`;
-            } else if (p2.hasShield) {
-                p2StatusElem.innerHTML = `<span class="badge-tag tag-p2">P2</span> 🛡️ <span class="status-shield">SHIELD</span>`;
-            } else {
-                p2StatusElem.innerHTML = `<span class="badge-tag tag-p2">P2</span> 🧡 <span class="status-alive">ALIVE</span>`;
-            }
+        const container = document.getElementById('hudPlayers');
+        if (!container) return;
+        const html = this.level.players.map(p => {
+            const info = PLAYER_INFO[p.playerId] || { label: `P${p.playerId}`, heart: '💚' };
+            const name = p.playerId === 1 ? `${info.label} (Host)` : info.label;
+            const you = p.playerId === this.localPlayerId ? ' <span class="you-tag">YOU</span>' : '';
+            let state;
+            if (!p.isAlive) state = `💀 <span class="status-dead">DOWN</span>`;
+            else if (p.hasShield) state = `🛡️ <span class="status-shield">SHIELD</span>`;
+            else state = `${info.heart} <span class="status-alive">ALIVE</span>`;
+            return `<span class="hud-player"><span class="badge-tag tag-p${p.playerId}">${name}</span>${you} ${state}</span>`;
+        }).join('');
+        // Only touch the DOM when something changed (this runs every frame).
+        if (html !== this._lastStatusHtml) {
+            this._lastStatusHtml = html;
+            container.innerHTML = html;
         }
     }
 
@@ -91,11 +90,7 @@ export class CoopDOMDisplay {
             rect.style.top = actor.pos.y * CoopDOMDisplay.scale + 'px';
 
             if (actor.type === 'player') {
-                if (actor.playerId === 2) {
-                    rect.classList.add('player-orange'); // Bright orange for player 2
-                } else {
-                    rect.classList.add('player-blue'); // Cyan/blue for player 1
-                }
+                rect.classList.add(`player-p${actor.playerId}`);
 
                 if (!actor.isAlive) {
                     rect.classList.add('player-dead');
@@ -108,9 +103,22 @@ export class CoopDOMDisplay {
                 }
 
                 // Overhead Player Tag
-                const tag = rect.appendChild(CoopDOMDisplay.element('div', `player-tag tag-${actor.playerId === 2 ? 'p2' : 'p1'}`));
-                tag.textContent = actor.playerId === 2 ? 'P2 (ORANGE)' : 'P1 (BLUE)';
+                const info = PLAYER_INFO[actor.playerId];
+                const tag = rect.appendChild(CoopDOMDisplay.element('div', `player-tag tag-p${actor.playerId}`));
+                tag.textContent = actor.playerId === this.localPlayerId
+                    ? `${info.label} (YOU)`
+                    : `${info.label} (${info.color.toUpperCase()})`;
 
+            } else if (actor.type === 'plate') {
+                rect.classList.add(`group-${actor.group}`);
+                if (actor.pressed) rect.classList.add('pressed');
+            } else if (actor.type === 'gate') {
+                const state = this.level.gateState[actor.group] || { open: false, pressed: 0, required: 0 };
+                rect.classList.add(`group-${actor.group}`, state.open ? 'gate-open' : 'gate-closed');
+                if (actor.showLabel) {
+                    const label = rect.appendChild(CoopDOMDisplay.element('div', 'gate-label'));
+                    label.textContent = state.open ? `${actor.group.toUpperCase()} ✓` : `${actor.group.toUpperCase()} ${state.pressed}/${state.required}`;
+                }
             } else if (actor.type === 'turret') {
                 const barrel = rect.appendChild(CoopDOMDisplay.element('div', 'turret-barrel'));
                 barrel.style.transform = `rotate(${actor.angle}rad)`;
@@ -177,7 +185,7 @@ export class CoopDOMDisplay {
         const bottom = top + height;
 
         // Follow local player or centroid between alive players
-        const myPlayer = this.localPlayerId === 2 ? this.level.player2 : this.level.player1;
+        const myPlayer = this.level.localPlayer;
         let focalPlayer = myPlayer && myPlayer.isAlive ? myPlayer : this.level.player;
 
         if (!focalPlayer) return;
