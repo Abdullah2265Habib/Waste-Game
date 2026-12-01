@@ -1,14 +1,19 @@
 'use strict';
 
 /**
- * Squad levels: built for 3-4 players (still playable by 2: a gate never needs
- * more holders than "living players minus one", so someone can always walk through).
+ * Squad levels: built for 3-4 players. A gate never needs more holders than "living
+ * players minus one", so someone can always walk through. Levels 5 (Human Tower) and
+ * 8 (The Core) need a 3-player tower, so they need at least 3 players.
  *
  * Same legend as coopLevelsData.js, plus:
  *  @ % & $ : Player 1 / 2 / 3 / 4 start
  *  a b d f : Pressure plates (stand on one to press it)
  *  A B D F : Gates - open while enough plates with the SAME letter are pressed
  *  need    : how many plates of each letter must be pressed at once (default: all of them)
+ *
+ * Jump heights (for designing): alone you clear ledges up to 4 tiles high; standing on one
+ * teammate clears 5; the top of a 3-player tower clears 6. Downed players are revived by a
+ * teammate standing next to them for 1.5 s.
  */
 
 export const LEVELS_SQUAD = [
