@@ -137,9 +137,13 @@ export class CoopPlayer {
         this._moveX(step, level, keys);
         this._moveY(step, level, keys);
 
-        const otherActor = level.actorAt(this);
-        if (otherActor) {
-            level.playerTouched(otherActor.type, otherActor, this);
+        // Check every overlapping actor (the other player standing nearby must not
+        // hide a hazard or coin underneath).
+        const touching = level.actorsAt ? level.actorsAt(this) : [level.actorAt(this)].filter(Boolean);
+        for (const other of touching) {
+            if (other.type === 'player') continue;
+            level.playerTouched(other.type, other, this);
+            if (!this.isAlive) break;
         }
     }
 
@@ -164,6 +168,7 @@ export class CoopPlayer {
         this.isCrouched = data.crouch;
         this.hasShield = data.shield;
         this.isAlive = data.alive;
+        this.invulnerableTimer = data.invuln ? 0.1 : 0;
         if (data.crouch) {
             this.size = new Vector(0.5, 0.5);
         } else {

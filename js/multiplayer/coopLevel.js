@@ -12,6 +12,9 @@ import { Cannon } from '../bussinessLogic/actors/cannon.js';
 import { Laser } from '../bussinessLogic/actors/laser.js';
 import { Ladder } from '../bussinessLogic/actors/ladder.js';
 import { Shield } from '../bussinessLogic/actors/shield.js';
+import { Bullet } from '../bussinessLogic/actors/bullet.js';
+import { CannonBall } from '../bussinessLogic/actors/cannonBall.js';
+import { Explosion } from '../bussinessLogic/actors/explosion.js';
 
 var coopActorChars = {
     '@': 'p1_start',
@@ -34,10 +37,39 @@ var coopActorChars = {
     'S': Shield,
 };
 
+// Moving / dangerous actors simulated ONLY by the host (Player 1) and streamed to Player 2.
+const NET_DRIVEN_KINDS = new Set(['lava', 'enemy', 'trackingEnemy', 'turret', 'cannon', 'bullet', 'cannonBall', 'explosion']);
+// Kinds included in the world snapshot (lasers are only time-synced; Player 2 runs them locally).
+const SYNCED_KINDS = new Set([...NET_DRIVEN_KINDS, 'laser']);
+const ANGLE_KINDS = new Set(['turret', 'cannon', 'bullet', 'cannonBall']);
+
+function kindOf(actor) {
+    return actor.emitterPos ? 'laser' : actor.type;
+}
+
+function round2(n) {
+    return Math.round(n * 100) / 100;
+}
+
+function overlaps(a, b) {
+    return a.pos.x + a.size.x > b.pos.x &&
+        a.pos.x < b.pos.x + b.size.x &&
+        a.pos.y + a.size.y > b.pos.y &&
+        a.pos.y < b.pos.y + b.size.y;
+}
+
 export class CoopLevel {
     static maxStep = 0.05;
 
-    constructor(plan, difficulty = 'normal') {
+    /**
+     * @param {number} localPlayerId 1 = host (authoritative world), 2 = Player 2 (world streamed from host)
+     */
+    constructor(plan, difficulty = 'normal', localPlayerId = 1) {
+        this.localPlayerId = localPlayerId;
+        this.isNetClient = localPlayerId === 2;
+        this.onLocalRemove = null; // Player 2: called with netId when it picks up / destroys an actor
+        this._dynCounter = 0;
+        this.localRemoved = new Set();
         this.width = plan[0].length;
         this.height = plan.length;
         this.grid = [];
@@ -93,6 +125,10 @@ export class CoopLevel {
         this.player1 = new CoopPlayer(this.p1StartPos, 1);
         this.player2 = new CoopPlayer(this.p2StartPos, 2);
 
+        // Plan actors get identical IDs on both machines because both build from the same plan.
+        this.actors.forEach((actor, i) => { actor.netId = 's' + i; });
+        this.staticIds = this.actors.map(a => a.netId);
+
         this.actors.push(this.player1);
         this.actors.push(this.player2);
 
@@ -106,9 +142,13 @@ export class CoopLevel {
         return [this.player1, this.player2];
     }
 
+    get localPlayer() {
+        return this.localPlayerId === 2 ? this.player2 : this.player1;
+    }
+
     /**
      * Dynamic getter for existing tracking actors (turrets, tracking enemy)
-     * Target the nearest living player
+     * Target the first living player
      */
     get player() {
         const alivePlayers = this.players.filter(p => p.isAlive);
@@ -137,28 +177,36 @@ export class CoopLevel {
         }
     }
 
+    _isRemotePlayer(actor) {
+        return actor.type === 'player' && actor.playerId !== this.localPlayerId;
+    }
+
+    /**
+     * Used by hazards (bullets, lasers...) to find what they hit. Hazards never "see" the
+     * remote player: that player's own machine decides whether it got hit.
+     */
     actorAt(actor) {
+        const isHazard = actor.type !== 'player';
         for (var i = 0; i < this.actors.length; i++) {
             var other = this.actors[i];
-            if (
-                other != actor &&
-                actor.pos.x + actor.size.x > other.pos.x &&
-                actor.pos.x < other.pos.x + other.size.x &&
-                actor.pos.y + actor.size.y > other.pos.y &&
-                actor.pos.y < other.pos.y + other.size.y
-            ) {
-                return other;
-            }
+            if (other == actor) continue;
+            if (isHazard && this._isRemotePlayer(other)) continue;
+            if (overlaps(actor, other)) return other;
         }
     }
 
-    animate(step, localKeys, localPlayerId = 1) {
+    actorsAt(actor) {
+        return this.actors.filter(other => other !== actor && overlaps(actor, other));
+    }
+
+    animate(step, localKeys, localPlayerId = this.localPlayerId) {
         if (this.status != null) this.finishDelay -= step;
 
         while (step > 0) {
             var thisStep = Math.min(step, CoopLevel.maxStep);
 
-            this.actors.forEach((actor) => {
+            // Copy: actors may add/remove themselves while acting.
+            this.actors.slice().forEach((actor) => {
                 if (actor === this.player1) {
                     if (localPlayerId === 1) {
                         actor.act(thisStep, this, localKeys);
@@ -167,6 +215,8 @@ export class CoopLevel {
                     if (localPlayerId === 2) {
                         actor.act(thisStep, this, localKeys);
                     }
+                } else if (this.isNetClient && NET_DRIVEN_KINDS.has(kindOf(actor))) {
+                    this._animateNetActor(actor, thisStep);
                 } else {
                     actor.act(thisStep, this);
                 }
@@ -182,9 +232,41 @@ export class CoopLevel {
         }
     }
 
+    _inBlast(explosion, player) {
+        if (explosion.timer >= explosion.duration * 0.6) return false;
+        const c = explosion.pos.plus(explosion.size.times(0.5));
+        const p = player.pos.plus(player.size.times(0.5));
+        const dx = p.x - c.x;
+        const dy = p.y - c.y;
+        return Math.sqrt(dx * dx + dy * dy) < explosion.blastRadius;
+    }
+
+    _removeActor(actor) {
+        this.actors = this.actors.filter(other => other != actor);
+        if (this.isNetClient && actor && actor.netId) {
+            // Don't let the next host snapshot bring it back; tell the host to remove it too.
+            this.localRemoved.add(actor.netId);
+            if (this.onLocalRemove) this.onLocalRemove(actor.netId);
+        }
+    }
+
     playerTouched(type, actor, playerInst) {
-        const targetPlayer = playerInst || this.player;
+        let targetPlayer = playerInst;
+        if (!targetPlayer && actor && actor.type === 'player') {
+            targetPlayer = actor; // obstacle (grid) contact reported by the player itself
+        }
+        if (!targetPlayer && actor) {
+            // Hazard reported a hit without saying who: it can only be the local player.
+            const local = this.localPlayer;
+            const hit = type === 'explosion' ? this._inBlast(actor, local) : overlaps(actor, local);
+            targetPlayer = hit ? local : null;
+        }
         if (!targetPlayer || !targetPlayer.isAlive) return;
+        // The remote player's life, shield and pickups are decided on its own machine.
+        if (targetPlayer.playerId !== this.localPlayerId) return;
+
+        if (type === 'laserOn') type = 'laser';
+        if (type === 'explosion' && actor && actor.blastRadius && !this._inBlast(actor, targetPlayer)) return;
 
         if (
             type === 'lava' ||
@@ -200,8 +282,8 @@ export class CoopLevel {
             if (targetPlayer.hasShield) {
                 targetPlayer.hasShield = false;
                 targetPlayer.invulnerableTimer = 0.8;
-                if (type === 'bullet' || type === 'cannonBall' || type === 'explosion') {
-                    this.actors = this.actors.filter(other => other != actor);
+                if (type === 'bullet' || type === 'cannonBall') {
+                    this._removeActor(actor);
                 }
                 return;
             }
@@ -218,20 +300,162 @@ export class CoopLevel {
             }
 
         } else if (type === 'shield') {
-            this.actors = this.actors.filter(other => other != actor);
+            this._removeActor(actor);
             targetPlayer.hasShield = true;
 
         } else if (type === 'spring') {
             targetPlayer.speed.y = -30;
 
         } else if (type === 'coin') {
-            this.actors = this.actors.filter(other => other != actor);
+            this._removeActor(actor);
             this.collectedCoins++;
+            this._checkWin();
+        }
+    }
 
-            if (!this.actors.some(act => act.type === 'coin')) {
-                this.status = 'won';
-                this.finishDelay = 1.2;
+    _checkWin() {
+        if (this.status == null && !this.actors.some(act => act.type === 'coin')) {
+            this.status = 'won';
+            this.finishDelay = 1.2;
+        }
+    }
+
+    // ==========================================
+    // NETWORK WORLD SYNC
+    // ==========================================
+
+    /** Host: compact snapshot of every moving / dangerous actor. */
+    serializeWorld() {
+        const list = [];
+        const present = new Set();
+        this.actors.forEach(actor => {
+            if (actor.type === 'player') return;
+            if (!actor.netId) actor.netId = 'd' + (++this._dynCounter);
+            present.add(actor.netId);
+            const kind = kindOf(actor);
+            if (!SYNCED_KINDS.has(kind)) return;
+            const entry = [actor.netId, kind, round2(actor.pos.x), round2(actor.pos.y)];
+            if (ANGLE_KINDS.has(kind)) entry.push(round2(actor.angle || 0));
+            else if (kind === 'laser' || kind === 'explosion') entry.push(round2(actor.timer || 0));
+            list.push(entry);
+        });
+        return {
+            a: list,
+            g: this.staticIds.filter(id => !present.has(id)) // picked-up coins / shields
+        };
+    }
+
+    /** Player 2: apply the host's snapshot. */
+    applyWorld(snap) {
+        if (!snap || !Array.isArray(snap.a)) return;
+        const now = performance.now();
+        const byId = new Map();
+        this.actors.forEach(a => { if (a.netId) byId.set(a.netId, a); });
+
+        const seen = new Set();
+        snap.a.forEach(([id, kind, x, y, extra]) => {
+            if (this.localRemoved.has(id)) return;
+            seen.add(id);
+            const target = new Vector(x, y);
+            let actor = byId.get(id);
+
+            if (!actor) {
+                actor = this._spawnNetActor(kind, target, extra);
+                if (!actor) return;
+                actor.netId = id;
+                // Keep players drawn on top.
+                this.actors.splice(this.actors.indexOf(this.player1), 0, actor);
+                actor._netTarget = target;
+                actor._netSnap = target;
+                actor._netTime = now;
+                actor._netAge = 0;
+                actor._netVel = actor.dir ? actor.dir.times(actor.speed) : new Vector(0, 0);
+                return;
             }
+
+            if (kind === 'laser') {
+                if (Math.abs((actor.timer || 0) - extra) > 0.15) actor.timer = extra;
+                return;
+            }
+
+            // Estimate velocity from consecutive snapshots for smooth extrapolation.
+            let vel = new Vector(0, 0);
+            if (actor._netSnap && actor._netTime) {
+                const dt = (now - actor._netTime) / 1000;
+                if (dt > 0.005 && dt < 0.5) {
+                    vel = target.minus(actor._netSnap).times(1 / dt);
+                }
+            }
+            if (Math.abs(vel.x) + Math.abs(vel.y) > 40) {
+                // Teleport (e.g. dripping lava reset): jump straight there.
+                vel = new Vector(0, 0);
+                actor.pos = target;
+            }
+            actor._netVel = vel;
+            actor._netSnap = target;
+            actor._netTarget = target;
+            actor._netTime = now;
+            actor._netAge = 0;
+
+            if (ANGLE_KINDS.has(kind)) actor.angle = extra;
+            if (kind === 'explosion') {
+                actor.timer = extra;
+                actor.progress = Math.min(extra / actor.duration, 1);
+            }
+        });
+
+        // Projectiles / explosions the host no longer has.
+        this.actors = this.actors.filter(a => a.type === 'player' || !a.netId || a.netId[0] !== 'd' || seen.has(a.netId));
+
+        // Coins / shields picked up on the host.
+        if (Array.isArray(snap.g) && snap.g.length) {
+            const gone = new Set(snap.g);
+            this.actors = this.actors.filter(a => !gone.has(a.netId));
+        }
+    }
+
+    _spawnNetActor(kind, pos, extra) {
+        const dir = new Vector(Math.cos(extra || 0), Math.sin(extra || 0));
+        const speedMult = this.difficulty === 'hardcore' ? 1.3 : this.difficulty === 'easy' ? 0.8 : 1.0;
+        let actor = null;
+        if (kind === 'bullet') actor = new Bullet(pos, dir, speedMult);
+        else if (kind === 'cannonBall') actor = new CannonBall(pos, dir, speedMult);
+        else if (kind === 'explosion') {
+            actor = new Explosion(pos);
+            actor.pos = pos;
+            actor.timer = extra || 0;
+            actor.progress = Math.min(actor.timer / actor.duration, 1);
+        }
+        return actor;
+    }
+
+    /** Player 2: move a host-driven actor toward its latest snapshot (with short extrapolation). */
+    _animateNetActor(actor, step) {
+        if (actor.type === 'explosion') {
+            actor.timer = (actor.timer || 0) + step;
+            actor.progress = Math.min(actor.timer / actor.duration, 1);
+        }
+        if (!actor._netTarget) return;
+        actor._netAge = (actor._netAge || 0) + step;
+        if (actor._netAge < 0.25 && actor._netVel) {
+            actor._netTarget = actor._netTarget.plus(actor._netVel.times(step));
+        }
+        const d = actor._netTarget.minus(actor.pos);
+        if (Math.abs(d.x) + Math.abs(d.y) > 2) {
+            actor.pos = actor._netTarget;
+        } else {
+            actor.pos = actor.pos.plus(d.times(Math.min(1, step * 15)));
+        }
+    }
+
+    /** Host: Player 2 picked up / destroyed an actor on its screen. */
+    applyRemoteRemoval(netId) {
+        const actor = this.actors.find(a => a.netId === netId);
+        if (!actor) return;
+        this.actors = this.actors.filter(a => a !== actor);
+        if (actor.type === 'coin') {
+            this.collectedCoins++;
+            this._checkWin();
         }
     }
 }

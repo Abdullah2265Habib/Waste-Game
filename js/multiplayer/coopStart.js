@@ -8,6 +8,8 @@ import { CoopLevel } from './coopLevel.js';
 import { CoopStorage } from './coopStorage.js';
 import { coopNet } from './network.js';
 
+const WORLD_SYNC_INTERVAL_MS = 50; // 20 Hz world snapshots from host
+
 class CoopGameManager {
     constructor() {
         const urlParams = new URLSearchParams(window.location.search);
@@ -84,6 +86,13 @@ class CoopGameManager {
                     this.level.player2.deserialize(state);
                 }
             });
+
+            // Player 2 picked up a coin / shield (or its shield destroyed a projectile).
+            coopNet.on('P2_REMOVE', (data) => {
+                if (this.level && data && data.id && data.lv === this.currentLevelIndex) {
+                    this.level.applyRemoteRemoval(data.id);
+                }
+            });
         } else {
             // Player 2 receives Host Player 1's direct position and state
             coopNet.on('P1_STATE', (state) => {
@@ -94,10 +103,12 @@ class CoopGameManager {
 
             // Player 2 receives World state (coins, game status)
             coopNet.on('WORLD_SYNC', (data) => {
-                if (this.level && data) {
-                    this.level.collectedCoins = data.coins;
-                    if (data.status) this.level.status = data.status;
-                }
+                if (!this.level || !data) return;
+                // Ignore snapshots from a different level (in flight during a level change).
+                if (data.lv !== undefined && data.lv !== this.currentLevelIndex) return;
+                this.level.collectedCoins = data.coins;
+                if (data.status) this.level.status = data.status;
+                if (data.world) this.level.applyWorld(data.world);
             });
 
             coopNet.on('LEVEL_CHANGE', (data) => {
@@ -146,7 +157,12 @@ class CoopGameManager {
             return;
         }
 
-        this.level = new CoopLevel(LEVELS_COOP[index], this.difficulty);
+        this.level = new CoopLevel(LEVELS_COOP[index], this.difficulty, this.localPlayerId);
+        if (!this.isHost) {
+            const levelIndex = index;
+            this.level.onLocalRemove = (id) => coopNet.send('P2_REMOVE', { id, lv: levelIndex });
+        }
+        this.lastWorldSyncAt = 0;
         this.display = new CoopDOMDisplay(
             document.body,
             this.level,
@@ -175,10 +191,17 @@ class CoopGameManager {
                 // Broadcast Player 1 state and World state
                 if (coopNet.isConnected && this.level.player1) {
                     coopNet.send('P1_STATE', this.level.player1.serialize());
-                    coopNet.send('WORLD_SYNC', {
-                        coins: this.level.collectedCoins,
-                        status: this.level.status
-                    });
+                    // Host is the single source of truth for lava, enemies, bullets, etc.
+                    const now = performance.now();
+                    if (now - this.lastWorldSyncAt >= WORLD_SYNC_INTERVAL_MS) {
+                        this.lastWorldSyncAt = now;
+                        coopNet.send('WORLD_SYNC', {
+                            lv: this.currentLevelIndex,
+                            coins: this.level.collectedCoins,
+                            status: this.level.status,
+                            world: this.level.serializeWorld()
+                        });
+                    }
                 }
 
                 if (this.level.isFinished()) {
